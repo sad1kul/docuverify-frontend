@@ -57,8 +57,8 @@ function Status({ status }: { status: string }) { return <span className={`badge
 function DocumentDetail() {
   const { id = '' } = useParams();
   const cache = useQueryClient();
-  const doc = useQuery({ queryKey: ['document', id], queryFn: () => documentApi.getDocument(id) });
-  const segments = useQuery({ queryKey: ['segments', id], queryFn: () => documentApi.segments(id) });
+  const doc = useQuery({ queryKey: ['document', id], queryFn: () => documentApi.getDocument(id), refetchInterval: (query) => query.state.data && !isTerminalDocument(query.state.data.status) ? pollMs : false });
+  const segments = useQuery({ queryKey: ['segments', id], queryFn: () => documentApi.segments(id), refetchInterval: () => doc.data && !isTerminalDocument(doc.data.status) ? pollMs : false });
   const records = useQuery({ queryKey: ['document-extractions', id], queryFn: () => documentApi.extractionsForDocument(id), refetchInterval: (q) => (q.state.data?.summary?.pending ?? 0) > 0 ? pollMs : false });
   const [message, setMessage] = useState('');
   const retryDoc = useMutation({ mutationFn: () => documentApi.retryDocument(id), onSuccess: () => { setMessage('Document retry queued.'); void cache.invalidateQueries({ queryKey: ['document'] }); void cache.invalidateQueries({ queryKey: ['documents'] }); }, onError: (cause) => setMessage(errorMessage(cause)) });
@@ -69,7 +69,7 @@ function DocumentDetail() {
   if (!document) return <main className="page"><p role="alert" className="error">Document not found.</p></main>;
   const allRecords = records.data?.items ?? [];
   return <main className="page"><Link to="/">← Documents</Link><div className="page-title"><div><p className="eyebrow">DOCUMENT DETAIL</p><h1>{document.original_filename}</h1><p>{document.file_type} · {document.page_count ?? 'Unknown'} pages · {document.id}</p></div><Status status={document.status} /></div>
-    {document.status === 'failed' && <button disabled={retryDoc.isPending} onClick={() => retryDoc.mutate()}>Retry document</button>}{message && <p role="status">{message}</p>}
+    {['failed', 'partially_extracted'].includes(document.status) && <button disabled={retryDoc.isPending} onClick={() => retryDoc.mutate()}>Retry document</button>}{message && <p role="status">{message}</p>}
     {document.error && <p className="error">{document.error}</p>}
     <section className="panel"><div className="panel-heading"><div><h2>Invoice segments</h2><p>Automatic segmentation boundaries</p></div></div>{segments.isLoading ? <p>Loading segments…</p> : segments.data?.length ? <div className="table-wrap"><table><thead><tr><th>Segment</th><th>Pages</th><th>Status</th><th>Confidence</th><th>Invoice hint</th><th>Reasons</th><th>Source</th></tr></thead><tbody>{segments.data.map((s: Segment) => <tr key={s.id}><td>{s.segment_index}</td><td>{s.page_start}–{s.page_end}</td><td>{s.status}</td><td>{s.confidence}</td><td>{s.invoice_number_hint ?? '—'}</td><td>{s.reasons.join(', ')}</td><td>{s.source}</td></tr>)}</tbody></table></div> : <p>No segments.</p>}</section>
     <section className="panel"><div className="panel-heading"><div><h2>Extraction records</h2><p>{records.data?.summary ? `${records.data.summary.pending} pending · ${records.data.summary.failed} failed · ${records.data.summary.skipped} skipped` : 'Loading status…'}</p></div>{document.status === 'extracted' && records.data?.summary?.failed ? <button disabled={retryExtraction.isPending} onClick={() => retryExtraction.mutate()}>Retry failed extractions</button> : null}</div>
@@ -114,7 +114,7 @@ function ExtractionCard({ record, documentId }: { record: Extraction; documentId
       else if (field === 'line_items' && values[field] !== undefined) {
         try { patch[field] = JSON.parse(lineItems); } catch { setError('Line items must be valid JSON.'); return; }
       } else if (field !== 'line_items' && values[field] !== undefined && values[field] !== display(initialValue(current!, field))) {
-        patch[field] = ['subtotal', 'tax', 'total'].includes(field) ? values[field] : values[field] === '' ? null : values[field];
+        patch[field] = values[field] === '' ? null : values[field];
       }
     }
     if (Object.keys(patch).length === 0) { setEditing(false); return; }

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { documentApi } from './client';
+import { ApiError, documentApi } from './client';
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -11,5 +11,13 @@ describe('document API client', () => {
     const result = await documentApi.upload([new File(['pdf'], 'known.pdf', { type: 'application/pdf' })]);
     expect(result.results[0]).toMatchObject({ outcome: 'duplicate', http_status: 409, document_id: 'doc-existing' });
     expect(fetchMock).toHaveBeenCalledWith('/api/v1/documents', expect.objectContaining({ method: 'POST', body: expect.any(FormData) }));
+  });
+
+  it('turns a non-JSON upload error into an ApiError instead of leaking a parser failure', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({ status: 503, ok: false, json: async () => { throw new SyntaxError('Unexpected token'); } });
+    vi.stubGlobal('fetch', fetchMock);
+    const failure = documentApi.upload([new File(['pdf'], 'broken.pdf', { type: 'application/pdf' })]);
+    await expect(failure).rejects.toBeInstanceOf(ApiError);
+    await expect(failure).rejects.toMatchObject({ status: 503, message: 'Request failed (503)' });
   });
 });

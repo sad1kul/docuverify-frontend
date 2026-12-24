@@ -30,7 +30,8 @@ export const documentApi = {
     const form = new FormData();
     files.forEach((file) => form.append('files', file));
     return fetch('/api/v1/documents', { method: 'POST', body: form }).then(async (response) => {
-      const body: unknown = await response.json();
+      let body: unknown;
+      try { body = await response.json(); } catch { body = undefined; }
       if (response.status === 409 && typeof body === 'object' && body !== null && 'results' in body) return body as UploadResponse;
       if (!response.ok) {
         const message = typeof body === 'object' && body !== null && 'error' in body ? String(body.error) : `Request failed (${response.status})`;
