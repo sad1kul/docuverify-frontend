@@ -1,65 +1,39 @@
 # DocuVerify Frontend
 
-React and TypeScript workspace for the AI-powered document intelligence assessment. The interface uses a review-first document workflow inside a calm enterprise navigation shell.
+A small responsive React and TypeScript UI for the local DocuVerify document processing API. It supports multi-file upload, document and extraction status polling, segment and validation review, manual field correction, retry and filtered extraction search. It has no authentication, semantic search or WebSocket connection.
 
-## Current status
+## Local setup
 
-- The application is runnable in **mock mode** with synthetic sample documents.
-- The API client boundary and local Vite proxy are in place.
-- The backend checkout currently exposes health endpoints only; document routes are not yet available. The live endpoint assumptions are documented in [`docs/backend-contract.md`](docs/backend-contract.md) and must be reconciled with the backend before enabling live mode.
-- Sample figures and invoice content are illustrative, not evaluation results.
+Requirements: Node.js 20.19+ or 22.12+, npm 10+.
 
-## Requirements
-
-- Node.js 20.19+ or 22.12+
-- npm 10+
-- FastAPI at `http://127.0.0.1:8000` only when using the live API mode
-
-## Run locally
+Start the backend first. In the backend checkout, use its documented local development command (typically `uv run uvicorn app.main:app --host 127.0.0.1 --port 8000`) and confirm it is listening on `127.0.0.1:8000`. Then run the frontend:
 
 ```bash
+cd docuverify-frontend
 npm install
 cp .env.example .env.local
 npm run dev
 ```
 
-Open `http://127.0.0.1:5173`. The default `VITE_API_MODE=mock` needs no backend or credentials.
+Open `http://127.0.0.1:5173`. Vite proxies `/api` to `http://127.0.0.1:8000`. Change `API_PROXY_TARGET` in `.env.local` only when the local backend listens elsewhere. The optional `DOCUVERIFY_API_KEY` is added by the development proxy as a request header and is never exposed through a `VITE_` browser variable. Do not add credentials to `.env.example`.
 
-To point the Vite proxy at a different local backend, set `API_PROXY_TARGET` in `.env.local`. If backend inspection confirms an application API key is required, set `DOCUVERIFY_API_KEY` there. Do not prefix this secret with `VITE_`; Vite variables with that prefix are exposed to browser code.
-
-## Available commands
+## Commands
 
 ```bash
-npm run dev        # local development server
+npm run lint       # ESLint
 npm run typecheck  # TypeScript project check
-npm run build      # type-check and create production assets
+npm test           # Vitest and React Testing Library with mocked API responses
+npm run build      # production TypeScript check and Vite build
 npm run preview    # serve the production build locally
 ```
 
-## UI flows
+The tests do not call the backend or external services. The live API paths and payload rules are documented in [docs/backend-contract.md](docs/backend-contract.md).
 
-- Overview with sample document counts, recent uploads and review queue.
-- Multi-file upload modal for PDF, image, XLSX, XLS and CSV files.
-- Document list with keyword filter and processing status.
-- Review screen with source-document preview, editable invoice fields, validation findings and retry action.
-- Keyword search; semantic search is marked as a preview until its backend endpoint is agreed.
+## User flows
 
-## Security notes
-
-- The frontend never connects directly to Neon or the LLM provider.
-- The Groq credential belongs in the FastAPI environment, never in frontend configuration.
-- The `/api` Vite proxy is for local development. It does not replace production authentication.
-- Do not upload real invoices while the application is in mock mode; files are not persisted by the mock adapter.
-- The review pane's invoice sheet is a visual mock generated from synthetic extracted fields, not an original PDF rendering.
-
-## Project layout
-
-```text
-src/
-  api/        API types, mock adapter and live adapter
-  App.tsx     Workspace shell and document flows
-  main.tsx    React, router and TanStack Query setup
-  styles.css  Responsive visual system
-docs/
-  backend-contract.md
-```
+- Upload PDF, image, CSV, XLS and XLSX files together; see each accepted, duplicate or rejected outcome and open an existing duplicate document when its id is returned.
+- Follow document processing and pending extraction records from the document list.
+- Review invoice segments, extraction fields, validation issue severity/codes/details and duplicate peer links.
+- Manually patch only changed writable extraction fields. Clearing a scalar sends explicit `null`; line items are replaced as a whole list. API validation errors are shown beside the editor.
+- Retry failed documents and failed extractions, including conflict responses.
+- Search extraction records by keyword and the API's documented filters with pagination.

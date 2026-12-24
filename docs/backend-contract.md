@@ -1,27 +1,23 @@
-# Frontend / backend integration boundary
+# Local backend contract
 
-## What exists today
+The UI uses the FastAPI routes implemented by the backend `feature/structured-extraction` branch. The Vite proxy forwards `/api` to `http://127.0.0.1:8000`; the browser does not connect directly to a database or model provider.
 
-The backend checkout inspected for this UI exposes `GET /health`, `GET /health/db` and `GET /health/redis`. It does not yet expose document list, upload, extraction, correction, reprocessing or search routes. The frontend therefore defaults to synthetic fixtures and does not claim live document processing.
+## Documents
 
-## Proposed UI operations
+- `POST /api/v1/documents`: multipart form with repeated `files`. The response is `{ results: [{ filename, outcome, http_status, document_id, processing_job_id, status, error }] }`. A duplicate has `outcome: "duplicate"`, HTTP status 409, and the existing `document_id` when available.
+- `GET /api/v1/documents?limit=20&offset=0`: `{ items, total, limit, offset }`.
+- `GET /api/v1/documents/{id}`: document detail.
+- `POST /api/v1/documents/{id}/retry`: retry a failed document; conflicts are shown from the API response.
+- `GET /api/v1/documents/{id}/segments?limit=100&offset=0`: segment boundaries, status, confidence, reasons and source.
+- `GET /api/v1/documents/{id}/extractions?limit=100&offset=0`: extraction records plus pending/completed/failed/skipped summary.
 
-These are the operations the UI requires, not a claim that the backend already implements them. Before switching `VITE_API_MODE=live`, agree the exact route names, multipart field names, response schemas, pagination, error format and status mapping with the backend.
+The document list refreshes every 2.5 seconds while a document is nonterminal or a document extraction summary still has pending records. Detail records refresh while their pending summary is nonzero.
 
-| Operation | Current frontend assumption | Purpose |
-|---|---|---|
-| List/search | `GET /api/v1/documents?q=...` | Return paginated document records and keyword matches |
-| Upload | `POST /api/v1/documents` with repeated `files` form fields | Accept multiple supported files and return queued records |
-| Document detail | `GET /api/v1/documents/{id}` | Return metadata, extracted invoice and validation issues |
-| Correction | `PATCH /api/v1/documents/{id}/corrections` | Persist human-corrected invoice data |
-| Retry | `POST /api/v1/documents/{id}/reprocess` | Enqueue a failed document again |
+## Extractions
 
-Live mode is intentionally opt-in. The present main backend does not satisfy this contract, so use mock mode until the backend API is implemented and verified.
+- `GET /api/v1/extractions` accepts `supplier`, `invoice_number`, `date_from`, `date_to`, `currency`, `total_min`, `total_max`, `review_status`, `has_errors`, `document_id`, `q`, `limit` and `offset`.
+- `GET /api/v1/extractions/{id}` returns fields and validation issues.
+- `PATCH /api/v1/extractions/{id}` accepts only changed writable fields: `invoice_number`, `invoice_date`, `supplier_name`, `customer_name`, `subtotal`, `tax`, `total`, `currency`, and `line_items`. Scalar null clears that value. Amounts are sent as decimal strings, dates as `YYYY-MM-DD`, and currency as three uppercase letters. `line_items` replaces the complete list. The UI never sends status, source, review status, error code, model, prompt version, ids or timestamps. HTTP 422 errors remain visible beside the form.
+- `POST /api/v1/documents/{id}/extraction/retry`: retry failed extraction records for a document. HTTP 409 conflicts are surfaced in the UI.
 
-## UI status vocabulary
-
-The UI type includes `uploaded`, `queued`, `inspecting`, `inspected`, `extracting`, `validating`, `review_required`, `completed` and `failed`, matching the document status vocabulary in the backend design notes. API responses should use a stable enum or map explicitly in the adapter; do not silently coerce unknown values.
-
-## Vite proxy and credentials
-
-The browser calls the same-origin `/api` path. Vite forwards it to `API_PROXY_TARGET` (default `http://127.0.0.1:8000`). No CORS change is needed for this local path. `DOCUVERIFY_API_KEY`, if the API later requires it, is read by the Node-side Vite config and added only to proxied requests; it is not a browser variable. The Groq key remains exclusively in the backend.
+The API contract is based on the backend route and Pydantic schema definitions, not inferred from the older UI mock.

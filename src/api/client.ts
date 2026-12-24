@@ -1,40 +1,53 @@
-import { mockApi } from './mock-api';
-import type { DocumentApi } from './types';
+import type { DocumentList, DocumentRecord, ExtractionDetail, ExtractionFilters, ExtractionList, Segment, UploadResponse } from './types';
 
-const mode = import.meta.env.VITE_API_MODE ?? 'mock';
+export class ApiError extends Error {
+  constructor(public status: number, message: string, public body?: unknown) { super(message); this.name = 'ApiError'; }
+}
 
-const liveApi: DocumentApi = {
-  async listDocuments(query = '') {
-    const params = new URLSearchParams();
-    if (query) params.set('q', query);
-    const response = await fetch(`/api/v1/documents?${params.toString()}`);
-    if (!response.ok) throw new Error(`Document request failed (${response.status})`);
-    return response.json();
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const response = await fetch(path, init);
+  let body: unknown;
+  try { body = await response.json(); } catch { body = undefined; }
+  if (!response.ok) {
+    const message = typeof body === 'object' && body !== null && 'error' in body ? String(body.error) : `Request failed (${response.status})`;
+    throw new ApiError(response.status, message, body);
+  }
+  return body as T;
+}
+
+function query(params: Record<string, string | number | boolean | undefined>) {
+  const search = new URLSearchParams();
+  for (const [key, value] of Object.entries(params)) if (value !== undefined && value !== '') search.set(key, String(value));
+  return search.toString();
+}
+
+export const documentApi = {
+  listDocuments(limit = 20, offset = 0) {
+    return request<DocumentList>(`/api/v1/documents?${query({ limit, offset })}`);
   },
-  async getDocument(id) {
-    const response = await fetch(`/api/v1/documents/${encodeURIComponent(id)}`);
-    if (response.status === 404) return null;
-    if (!response.ok) throw new Error(`Document request failed (${response.status})`);
-    return response.json();
-  },
-  async saveCorrections(id, invoice) {
-    const response = await fetch(`/api/v1/documents/${encodeURIComponent(id)}/corrections`, { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify(invoice) });
-    if (!response.ok) throw new Error(`Could not save corrections (${response.status})`);
-    return response.json();
-  },
-  async reprocess(id) {
-    const response = await fetch(`/api/v1/documents/${encodeURIComponent(id)}/reprocess`, { method: 'POST' });
-    if (!response.ok) throw new Error(`Could not reprocess document (${response.status})`);
-    return response.json();
-  },
-  async uploadDocuments(files) {
+  getDocument(id: string) { return request<DocumentRecord>(`/api/v1/documents/${encodeURIComponent(id)}`); },
+  upload(files: File[]) {
     const form = new FormData();
     files.forEach((file) => form.append('files', file));
-    const response = await fetch('/api/v1/documents', { method: 'POST', body: form });
-    if (!response.ok) throw new Error(`Upload failed (${response.status})`);
-    return response.json();
+    return fetch('/api/v1/documents', { method: 'POST', body: form }).then(async (response) => {
+      const body: unknown = await response.json();
+      if (response.status === 409 && typeof body === 'object' && body !== null && 'results' in body) return body as UploadResponse;
+      if (!response.ok) {
+        const message = typeof body === 'object' && body !== null && 'error' in body ? String(body.error) : `Request failed (${response.status})`;
+        throw new ApiError(response.status, message, body);
+      }
+      return body as UploadResponse;
+    });
   },
+  retryDocument(id: string) { return request(`/api/v1/documents/${encodeURIComponent(id)}/retry`, { method: 'POST' }); },
+  segments(id: string) { return request<Segment[]>(`/api/v1/documents/${encodeURIComponent(id)}/segments?limit=100&offset=0`); },
+  extractionsForDocument(id: string) { return request<ExtractionList>(`/api/v1/documents/${encodeURIComponent(id)}/extractions?limit=100&offset=0`); },
+  extraction(id: string) { return request<ExtractionDetail>(`/api/v1/extractions/${encodeURIComponent(id)}`); },
+  search(filters: ExtractionFilters) { return request<ExtractionList>(`/api/v1/extractions?${query({ ...filters })}`); },
+  patchExtraction(id: string, patch: Record<string, unknown>) {
+    return request<ExtractionDetail>(`/api/v1/extractions/${encodeURIComponent(id)}`, { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify(patch) });
+  },
+  retryExtraction(documentId: string) { return request(`/api/v1/documents/${encodeURIComponent(documentId)}/extraction/retry`, { method: 'POST' }); },
 };
 
-export const documentApi: DocumentApi = mode === 'live' ? liveApi : mockApi;
-export const apiMode = mode;
+export const isTerminalDocument = (status: string) => ['extracted', 'partially_extracted', 'review_required', 'completed', 'failed'].includes(status);
