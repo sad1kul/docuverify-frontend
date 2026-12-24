@@ -21,3 +21,9 @@ describe('document API client', () => {
     await expect(failure).rejects.toMatchObject({ status: 503, message: 'Request failed (503)' });
   });
 });
+
+ it.each([413, 422, 503])('preserves individual upload outcomes on HTTP %s', async (status) => {
+ const payload = { results: [{ filename: 'bad.pdf', outcome: 'rejected', http_status: status, document_id: null, error: 'rejected' }] };
+ vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ status, ok: false, json: async () => payload }));
+ expect(await documentApi.upload([new File(['x'], 'bad.pdf')])).toEqual(payload);
+ });

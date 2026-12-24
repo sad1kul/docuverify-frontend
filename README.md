@@ -6,12 +6,13 @@ A small responsive React and TypeScript UI for the local DocuVerify document pro
 
 Requirements: Node.js 20.19+ or 22.12+, npm 10+.
 
-Start the backend first. In the backend checkout, use its documented local development command (typically `uv run uvicorn app.main:app --host 127.0.0.1 --port 8000`) and confirm it is listening on `127.0.0.1:8000`. Then run the frontend:
+Use the backend's isolated local development launcher with `.env.dev`: first run `uv run --locked python scripts/run_dev.py api --check` and the equivalent `worker --check`. Confirm Postgres port 55432, Redis port 56379, queue `docuverify-dev`, and storage `var/dev-documents`. Start the API and worker using that launcher only after those checks pass. The Groq User-Agent fix must be present and the configured model must be `openai/gpt-oss-120b`. Never start the default production-connected backend for this smoke test. Then run the frontend:
 
 ```bash
 cd docuverify-frontend
-npm install
-cp .env.example .env.local
+npm ci
+# Create only when absent; preserve existing local settings.
+test -f .env.local || cp .env.example .env.local
 npm run dev
 ```
 
@@ -37,3 +38,9 @@ The tests do not call the backend or external services. The live API paths and p
 - Manually patch only changed writable extraction fields. Clearing a scalar sends explicit `null`; line items are replaced as a whole list. API validation errors are shown beside the editor.
 - Retry failed documents and failed extractions, including conflict responses.
 - Search extraction records by keyword and the API's documented filters with pagination.
+
+## Local acceptance
+
+Use the existing seeded documents first: open their extraction details, inspect errors and review status separately from document status, follow both duplicate links, and search by supplier or invoice number prefix. A completed processing job does not mean extraction succeeded. `segment_needs_review` keeps a record under review after arithmetic issues are corrected. Uploads and retries can call Groq and write local processing data; run them only within your approved call budget. All automated frontend tests use mocked responses. There is no standalone mock server.
+
+The browser always requests relative `/api/v1/...` URLs. Set only `API_PROXY_TARGET=http://127.0.0.1:8000` for the local API target; do not configure a browser-held provider key or a direct backend base URL. The development proxy is not a production deployment configuration.

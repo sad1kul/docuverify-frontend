@@ -1,6 +1,6 @@
 # Local backend contract
 
-The UI uses the FastAPI routes implemented by the backend `feature/structured-extraction` branch. The Vite proxy forwards `/api` to `http://127.0.0.1:8000`; the browser does not connect directly to a database or model provider.
+The UI uses the FastAPI routes implemented by the backend `main` at `0afdddf` (read from route and schema source). The Vite proxy forwards `/api` to `http://127.0.0.1:8000`; the browser does not connect directly to a database or model provider.
 
 ## Documents
 
@@ -21,3 +21,18 @@ The document list refreshes every 2.5 seconds while a document is nonterminal or
 - `POST /api/v1/documents/{id}/extraction/retry`: retry failed extraction records for a document. HTTP 409 conflicts are surfaced in the UI.
 
 The API contract is based on the backend route and Pydantic schema definitions, not inferred from the older UI mock.
+
+## Status and error handling
+
+Document, processing-job and extraction statuses are independent. Extraction detail shows `status`, `error_code` and `review_status`, including failed records with empty `fields`. Duplicate issues link through `related_extraction_id`; a null peer is displayed without a link. Amounts are decimal strings; null values display as absent. `q` searches normalized supplier and invoice-number prefixes, not arbitrary text or semantic similarity.
+
+Upload uses repeated multipart `files`. An accepted member makes the overall response 202; otherwise the backend selects 503, 413, 422 or 409 by that precedence. Whenever a per-file `results` array exists, the UI preserves it even on an error HTTP status. A duplicate outcome links to the existing document. Non-JSON failures become ApiError.
+
+Both retry routes are document-scoped: `/documents/{id}/retry` for page/document processing and `/documents/{id}/extraction/retry` for failed field extractions. There is no `/extractions/{id}/retry`, `/corrections`, or `/reprocess` endpoint. Retry controls surface 409 conflicts and never retry automatically.
+
+Document detail refetches segments and extraction lists when document status changes, continues polling during processing and pending extraction, and refreshes individual extraction details when a record changes. Corrections refresh search results and other cached extraction details because duplicate peers can change too.
+
+
+## Backend revision used for this integration
+
+Route and schema review used backend main `0afdddfbdf86acc4d711dfb17d6a433ba5edea50`, plus published local-dev `553738d17bb700a0be5099b7a878655cbfb5e2aa` and Groq fix `c76274c87f9112bd8c53de6d96553f56613a4798`. The latter branches change local setup, configuration and provider transport, but do not change API routes or response schemas. The combined local checkout and running processes were not accessible from the implementation environment. Local acceptance must verify the actual checkout and services before uploads or retries.

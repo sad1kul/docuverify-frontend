@@ -83,7 +83,7 @@ describe('DocuVerify flows', () => {
     expect(await screen.findByText('queued')).toBeInTheDocument();
     await waitFor(() => expect(api.getDocument).toHaveBeenCalledTimes(3), { timeout: 9000, interval: 100 });
     await waitFor(() => expect(api.segments.mock.calls.length).toBeGreaterThanOrEqual(2), { timeout: 3000, interval: 100 });
-    await waitFor(() => expect(api.extractionsForDocument).toHaveBeenCalledTimes(2), { timeout: 6000, interval: 100 });
+    await waitFor(() => expect(api.extractionsForDocument.mock.calls.length).toBeGreaterThanOrEqual(2), { timeout: 6000, interval: 100 });
     expect(screen.getByText('completed')).toBeInTheDocument();
   }, 12000);
 
@@ -179,4 +179,13 @@ describe('DocuVerify flows', () => {
     await userEvent.click(screen.getByRole('button', { name: 'Search' }));
     await waitFor(() => expect(api.search).toHaveBeenLastCalledWith(expect.objectContaining({ q: 'INV-7', supplier: 'Northstar', review_status: 'valid', limit: 20, offset: 0 })));
   });
+});
+
+it('shows failed extraction status and error even when the document completed', async () => {
+ const failed = { ...detail, status: 'failed', error_code: 'llm_unavailable', review_status: 'needs_review', fields: {}, issues: [] };
+ api.extractionsForDocument.mockResolvedValue(extractionList([failed], { pending: 0, completed: 0, failed: 1, skipped: 0 }));
+ api.extraction.mockResolvedValue(failed);
+ renderApp('/documents/doc-1');
+ expect(await screen.findByRole('alert')).toHaveTextContent('Extraction error: llm_unavailable');
+ expect(screen.getByText(/review: needs_review/)).toBeInTheDocument();
 });
