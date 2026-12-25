@@ -2,13 +2,16 @@ import { useEffect, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link, NavLink, Route, Routes, useLocation, useNavigate, useParams } from 'react-router-dom';
 import { ApiError, documentApi, isTerminalDocument } from './api/client';
-import type { DocumentRecord, Extraction, ExtractionDetail, ExtractionFilters, Segment, UploadOutcome } from './api/types';
+import type { AdditionalFieldValue, DocumentRecord, Extraction, ExtractionDetail, ExtractionFilters, ExtractionPatch, Segment, UploadOutcome } from './api/types';
 
 const pollMs = 2500;
 const terminalForExtraction = ['extracted', 'partially_extracted', 'review_required', 'completed'];
-const display = (value: unknown) => value === null || value === undefined || value === '' ? '—' : typeof value === 'object' ? JSON.stringify(value) : String(value);
-const issueDetail = (value: unknown) => typeof value === 'object' && value !== null && 'message' in value ? String(value.message) : display(value);
-const statusLabel = (status: string) => status.replaceAll('_', ' ');
+const display = (value: unknown) => value === null || value === undefined || value === '' ? 'Not found in this invoice.' : typeof value === 'object' ? 'Available' : String(value);
+const issueDetail = (value: unknown) => typeof value === 'object' && value !== null && 'message' in value ? String(value.message) : typeof value === 'string' ? value : '';
+const statusLabel = (status: string) => ({ needs_review: 'Needs review', valid: 'Reviewed', failed: 'Failed', completed: 'Complete', extracted: 'Extracted', partially_extracted: 'Partially extracted', review_required: 'Review required' }[status] ?? status.replaceAll('_', ' '));
+const errorCodeMessage = (code: string) => ({ llm_unavailable: 'The extraction service is temporarily unavailable. Try again later.', llm_invalid_response: 'The invoice could not be read reliably. Try the extraction again or review the document.', extraction_failed: 'Extraction could not be completed. Try again or review the source document.' }[code] ?? 'Extraction could not be completed. Try again or review the source document.');
+const issueMessage = (code: string) => code === 'value_not_found_in_text' ? 'The extracted value could not be matched to the invoice text. Please review.' : ({ duplicate_invoice: 'This invoice may be a duplicate.', ambiguous_date: 'The invoice date is unclear. Please review.', segment_partially_sent: 'Some pages may be missing from this invoice.' }[code] ?? 'This invoice field needs attention.');
+const titleCase = (key: string) => key.replaceAll('_', ' ');
 
 function useDocumentIndex(offset = 0) {
   return useQuery({
@@ -81,6 +84,7 @@ function errorMessage(error: unknown) { return error instanceof ApiError ? `${er
 
 const editableFields = ['invoice_number', 'invoice_date', 'supplier_name', 'customer_name', 'subtotal', 'tax', 'total', 'currency', 'line_items'] as const;
 type EditableField = typeof editableFields[number];
+type LineItem = { description?: string; quantity?: string | number; unit_price?: string | number; amount?: string | number };
 function initialValue(record: ExtractionDetail, field: EditableField) {
   if (field in record.fields) {
     const stored = record.fields[field];
@@ -94,6 +98,10 @@ function initialValue(record: ExtractionDetail, field: EditableField) {
   if (field === 'total') return record.total_amount;
   return field === 'line_items' ? [] : null;
 }
+function reviewText(value: AdditionalFieldValue) { return value.status === 'uncertain' || value.status === 'conflicting' ? 'Please review.' : null; }
+function renderAdditionalValue(value: AdditionalFieldValue) {
+  return <div className="additional-value"><span>{value.value === null ? (reviewText(value) ?? 'Not found in this invoice.') : String(value.value)}</span>{reviewText(value) && value.value !== null && <strong>{reviewText(value)}</strong>}{value.evidence && <small>Invoice text: {value.evidence}</small>}{value.page !== null && <small>Page {value.page}</small>}</div>;
+}
 function ExtractionCard({ record, documentId }: { record: Extraction; documentId?: string }) {
   const detail = useQuery({ queryKey: ['extraction', record.id], queryFn: () => documentApi.extraction(record.id), refetchInterval: (query) => query.state.data?.status === 'pending' ? pollMs : false });
   const cache = useQueryClient();
@@ -101,34 +109,56 @@ function ExtractionCard({ record, documentId }: { record: Extraction; documentId
   const [editing, setEditing] = useState(false);
   const [values, setValues] = useState<Record<string, string>>({});
   const [cleared, setCleared] = useState<Set<string>>(new Set());
-  const [lineItems, setLineItems] = useState('[]');
+  const [lineItems, setLineItems] = useState<LineItem[]>([]);
   const [error, setError] = useState('');
-  const mutation = useMutation({ mutationFn: (patch: Record<string, unknown>) => documentApi.patchExtraction(record.id, patch), onSuccess: (updated) => { cache.setQueryData(['extraction', record.id], updated); void cache.invalidateQueries({ queryKey: ['extraction'], predicate: (query) => query.queryKey[1] !== record.id }); void cache.invalidateQueries({ queryKey: ['search'] }); void cache.invalidateQueries({ queryKey: ['document-extractions', documentId] }); void cache.invalidateQueries({ queryKey: ['documents'] }); setEditing(false); setError(''); }, onError: (cause) => setError(cause instanceof ApiError && cause.status === 422 ? `Validation error (422): ${cause.message}` : errorMessage(cause)) });
+  const [additionalValues, setAdditionalValues] = useState<Record<string, string>>({});
+  const [clearedAdditional, setClearedAdditional] = useState<Set<string>>(new Set());
+  const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const current = detail.data;
+  const mutation = useMutation({ mutationFn: (patch: ExtractionPatch) => documentApi.patchExtraction(record.id, patch), onSuccess: (updated) => { cache.setQueryData(['extraction', record.id], updated); void cache.invalidateQueries({ queryKey: ['extraction'], predicate: (query) => query.queryKey[1] !== record.id }); void cache.invalidateQueries({ queryKey: ['search'] }); void cache.invalidateQueries({ queryKey: ['document-extractions', documentId] }); void cache.invalidateQueries({ queryKey: ['documents'] }); setEditing(false); setError(''); setFieldErrors({}); }, onError: (cause) => {
+    if (cause instanceof ApiError && cause.status === 422) {
+      const body = cause.body as { detail?: unknown } | undefined;
+      const message = typeof body?.detail === 'string' ? body.detail : cause.message;
+      const index = message.match(/additional_fields\[(\d+)\]/)?.[1];
+      if (index !== undefined) {
+        const changedKeys = Object.entries(additionalValues).filter(([key, next]) => !clearedAdditional.has(key) && next !== String(current?.additional_fields[key]?.values[0]?.value ?? '')).map(([key]) => key);
+        const orderedKeys = [...changedKeys, ...Array.from(clearedAdditional)];
+        const key = orderedKeys[Number(index)];
+        if (key) setFieldErrors((old) => ({ ...old, [key]: 'This value was not accepted. Check it and try again.' }));
+        else setError('One or more values were not accepted. Check the fields and try again.');
+      } else setError('One or more values were not accepted. Check the fields and try again.');
+    } else setError(errorMessage(cause));
+  } });
   const value = (field: EditableField) => values[field] ?? (current && initialValue(current, field) != null ? String(initialValue(current, field)) : '');
   const retry = useMutation({ mutationFn: () => documentApi.retryExtraction(documentId!), onSuccess: () => { setError('Extraction retry queued.'); void cache.invalidateQueries({ queryKey: ['document-extractions', documentId] }); }, onError: (cause) => setError(errorMessage(cause)) });
-  const beginEdit = () => { setValues({}); setCleared(new Set()); setLineItems(JSON.stringify(initialValue(current!, 'line_items') ?? [], null, 2)); setEditing(true); };
+  const beginEdit = () => { setValues({}); setCleared(new Set()); setAdditionalValues({}); setClearedAdditional(new Set()); setFieldErrors({}); const items = initialValue(current!, 'line_items'); setLineItems(Array.isArray(items) ? items.filter((item): item is LineItem => typeof item === 'object' && item !== null) : []); setEditing(true); };
   const save = () => {
-    const patch: Record<string, unknown> = {};
+    const patch: ExtractionPatch = {};
     for (const field of editableFields) {
       if (cleared.has(field)) patch[field] = null;
-      else if (field === 'line_items' && values[field] !== undefined) {
-        try { patch[field] = JSON.parse(lineItems); } catch { setError('Line items must be valid JSON.'); return; }
-      } else if (field !== 'line_items' && values[field] !== undefined && values[field] !== display(initialValue(current!, field))) {
+      else if (field === 'line_items' && values[field] !== undefined) patch[field] = lineItems;
+      else if (field !== 'line_items' && values[field] !== undefined && values[field] !== display(initialValue(current!, field))) {
         patch[field] = values[field] === '' ? null : values[field];
       }
     }
+    const changedAdditional = Object.entries(additionalValues).filter(([key]) => !clearedAdditional.has(key) && additionalValues[key] !== String(current?.additional_fields[key]?.values[0]?.value ?? ''));
+    const additionalPatch = [...changedAdditional.map(([key, next]) => ({ key, value: next })), ...Array.from(clearedAdditional).map((key) => ({ key, value: null }))];
+    if (additionalPatch.length) patch.additional_fields = additionalPatch;
     if (Object.keys(patch).length === 0) { setEditing(false); return; }
     mutation.mutate(patch);
   };
   if (!current) return <article className="record"><b>Record {record.id}</b><p>{detail.isLoading ? 'Loading details…' : detail.error?.message}</p></article>;
-  return <article className="record"><div className="panel-heading"><div><h3>Record {record.record_index + 1}</h3><p><Status status={current.status} /> · review: {current.review_status} · {current.source}</p></div>{current.status === 'failed' && documentId && <button disabled={retry.isPending} onClick={() => retry.mutate()}>Retry failed extraction</button>}</div>
-    {current.error_code && <p role="alert" className="error">Extraction error: {current.error_code}</p>}
+  const failed = current.status === 'failed';
+  return <article className="record"><div className="panel-heading"><div><h3>Record {record.record_index + 1}</h3><p><Status status={current.status} /> · {current.review_status === 'needs_review' ? 'Please review.' : statusLabel(current.review_status)}</p></div>{failed && documentId && <button disabled={retry.isPending} onClick={() => retry.mutate()}>Retry failed extraction</button>}</div>
+    {failed ? <p role="alert" className="error">{errorCodeMessage(current.error_code ?? 'extraction_failed')}</p> : <>
     {!editing && error && <p role="status">{error}</p>}
-    <div className="fields">{editableFields.filter((field) => field !== 'line_items').map((field) => <div key={field}><b>{field.replaceAll('_', ' ')}</b><span>{display(initialValue(current, field))}</span></div>)}<div className="line-items"><b>Line items</b><pre>{display(initialValue(current, 'line_items'))}</pre></div></div>
-    {current.issues.length > 0 && <div className="issues"><h4>Validation issues</h4>{current.issues.map((issue) => <div key={issue.id} className={`issue issue-${issue.severity}`}><strong>{issue.severity}: {issue.code}</strong><span>Field: {issue.field ?? 'not specified'}</span><p>{issueDetail(issue.detail)}</p>{issue.code.toLowerCase().includes('duplicate') && (issue.related_extraction_id ? <Link to={`/search?extraction_id=${issue.related_extraction_id}`}>Open related extraction {issue.related_extraction_id}</Link> : <span>Related duplicate record is unavailable (no related id was returned).</span>)}</div>)}</div>}
-    {editing && <div className="edit-form"><h4>Manual correction</h4>{editableFields.filter((field) => field !== 'line_items').map((field) => <label key={field}>{field.replaceAll('_', ' ')}<input type={field === 'invoice_date' ? 'date' : 'text'} maxLength={field === 'currency' ? 3 : undefined} aria-label={field.replaceAll('_', ' ')} value={value(field)} onChange={(event) => { const changed = field === 'currency' ? event.target.value.toUpperCase() : event.target.value; setValues((old) => ({ ...old, [field]: changed })); setCleared((old) => { const next = new Set(old); next.delete(field); return next; }); }} /><button type="button" onClick={() => setCleared((old) => new Set(old).add(field))}>Clear</button>{cleared.has(field) && <small>Will send null</small>}</label>)}<label>Line items JSON (replaced as a whole list)<textarea value={lineItems} onChange={(event) => { setLineItems(event.target.value); setValues((old) => ({ ...old, line_items: 'changed' })); }} /></label>{error && <p className="error" role="alert">{error}</p>}<div className="form-actions"><button onClick={() => setEditing(false)}>Cancel</button><button className="primary" disabled={mutation.isPending} onClick={save}>Save changed fields</button></div></div>}
+    <div className="fields">{editableFields.filter((field) => field !== 'line_items').map((field) => <div key={field}><b>{titleCase(field)}</b><span>{display(initialValue(current, field))}</span></div>)}</div>
+    {Array.isArray(initialValue(current, 'line_items')) && (initialValue(current, 'line_items') as LineItem[]).length > 0 && <section className="line-items"><h4>Line items</h4><div className="table-wrap"><table><thead><tr><th>Description</th><th>Quantity</th><th>Unit price</th><th>Amount</th></tr></thead><tbody>{(initialValue(current, 'line_items') as LineItem[]).map((item, index) => <tr key={index}><td>{display(item.description)}</td><td>{display(item.quantity)}</td><td>{display(item.unit_price)}</td><td>{display(item.amount)}</td></tr>)}</tbody></table></div></section>}
+    {Object.keys(current.additional_fields ?? {}).length > 0 && <section className="additional-fields"><h4>Additional invoice fields</h4>{Object.entries(current.additional_fields).map(([key, field]) => <div className="additional-field" key={key}><div className="additional-heading"><b>{field.label || titleCase(key)}</b>{field.original_labels.length > 0 && <small>Invoice labels: {field.original_labels.join(', ')}</small>}</div>{field.values.map((item, index) => <div key={`${key}-${index}`}>{renderAdditionalValue(item)}</div>)}{editing && <label className="additional-edit">Correct {field.label || titleCase(key)}<input aria-label={`additional ${key}`} value={additionalValues[key] ?? String(field.values[0]?.value ?? '')} onChange={(event) => { setAdditionalValues((old) => ({ ...old, [key]: event.target.value })); setClearedAdditional((old) => { const next = new Set(old); next.delete(key); return next; }); setFieldErrors((old) => ({ ...old, [key]: '' })); }} /><button type="button" onClick={() => { setClearedAdditional((old) => new Set(old).add(key)); setAdditionalValues((old) => ({ ...old, [key]: '' })); }}>Remove field</button>{fieldErrors[key] && <small className="error" role="alert">{fieldErrors[key]}</small>}</label>}</div>)}</section>}
+    {current.issues.length > 0 && <div className="issues"><h4>Invoice review notes</h4>{current.issues.map((issue) => <div key={issue.id} className={`issue issue-${issue.severity === 'error' ? 'error' : 'info'}`}><strong>{issueMessage(issue.code)}</strong>{issue.field && <span>Field: {titleCase(issue.field.replace(/\[\d+\]/g, ''))}</span>}{issueDetail(issue.detail) && <p>{issueDetail(issue.detail)}</p>}{issue.code.toLowerCase().includes('duplicate') && (issue.related_extraction_id ? <Link to={`/search?extraction_id=${issue.related_extraction_id}`}>Open related invoice</Link> : <span>Related duplicate record is unavailable.</span>)}</div>)}</div>}
+    {editing && <div className="edit-form"><h4>Manual correction</h4>{editableFields.filter((field) => field !== 'line_items').map((field) => <label key={field}>{titleCase(field)}<input type={field === 'invoice_date' ? 'date' : 'text'} maxLength={field === 'currency' ? 3 : undefined} aria-label={titleCase(field)} value={value(field)} onChange={(event) => { const changed = field === 'currency' ? event.target.value.toUpperCase() : event.target.value; setValues((old) => ({ ...old, [field]: changed })); setCleared((old) => { const next = new Set(old); next.delete(field); return next; }); }} /><button type="button" onClick={() => setCleared((old) => new Set(old).add(field))}>Clear</button>{cleared.has(field) && <small>Will send null</small>}</label>)}<div className="line-item-editor"><h4>Line items</h4>{lineItems.map((item, index) => <div className="line-edit-row" key={index}>{(['description', 'quantity', 'unit_price', 'amount'] as const).map((column) => <label key={column}>{titleCase(column)}<input aria-label={`line item ${index + 1} ${titleCase(column)}`} value={String(item[column] ?? '')} onChange={(event) => { const next = [...lineItems]; next[index] = { ...item, [column]: event.target.value }; setLineItems(next); setValues((old) => ({ ...old, line_items: 'changed' })); }} /></label>)}<button type="button" onClick={() => { setLineItems((old) => old.filter((_, row) => row !== index)); setValues((old) => ({ ...old, line_items: 'changed' })); }}>Remove row</button></div>)}<button type="button" onClick={() => { setLineItems((old) => [...old, {}]); setValues((old) => ({ ...old, line_items: 'changed' })); }}>Add line item</button></div>{error && <p className="error" role="alert">{error}</p>}<div className="form-actions"><button onClick={() => setEditing(false)}>Cancel</button><button className="primary" disabled={mutation.isPending} onClick={save}>Save changed fields</button></div></div>}
     {!editing && <button onClick={beginEdit}>Edit fields</button>}
+    </>}
   </article>;
 }
 
@@ -142,7 +172,7 @@ function SearchPage() {
   const set = (name: keyof ExtractionFilters, value: string | boolean | number | undefined) => setFilters((current) => ({ ...current, [name]: value, offset: 0 }));
   const extractionDetail = useQuery({ queryKey: ['extraction', extractionId], queryFn: () => documentApi.extraction(extractionId!), enabled: Boolean(extractionId) });
   return <main className="page"><div className="page-title"><div><p className="eyebrow">EXTRACTION SEARCH</p><h1>Search invoices</h1><p>Keyword search and filter extracted records.</p></div></div>{extractionId && <section className="panel"><div className="panel-heading"><h2>Extraction record</h2><Link to="/search">Close</Link></div>{extractionDetail.data ? <ExtractionCard record={extractionDetail.data} /> : extractionDetail.isError ? <p role="alert">{extractionDetail.error.message}</p> : <p>Loading extraction…</p>}</section>}<section className="panel"><form className="filter-grid" onSubmit={(event) => { event.preventDefault(); setApplied(filters); }}><label>Keyword<input value={filters.q ?? ''} onChange={(e) => set('q', e.target.value)} placeholder="Supplier or invoice number prefix" /></label><label>Supplier<input value={filters.supplier ?? ''} onChange={(e) => set('supplier', e.target.value)} /></label><label>Invoice number<input value={filters.invoice_number ?? ''} onChange={(e) => set('invoice_number', e.target.value)} /></label><label>Document ID<input value={filters.document_id ?? ''} onChange={(e) => set('document_id', e.target.value)} /></label><label>Currency<input maxLength={3} value={filters.currency ?? ''} onChange={(e) => set('currency', e.target.value.toUpperCase())} /></label><label>Date from<input type="date" value={filters.date_from ?? ''} onChange={(e) => set('date_from', e.target.value)} /></label><label>Date to<input type="date" value={filters.date_to ?? ''} onChange={(e) => set('date_to', e.target.value)} /></label><label>Total min<input inputMode="decimal" value={filters.total_min ?? ''} onChange={(e) => set('total_min', e.target.value)} /></label><label>Total max<input inputMode="decimal" value={filters.total_max ?? ''} onChange={(e) => set('total_max', e.target.value)} /></label><label>Review status<select value={filters.review_status ?? ''} onChange={(e) => set('review_status', e.target.value || undefined)}><option value="">Any</option><option value="valid">Valid</option><option value="needs_review">Needs review</option></select></label><label>Has errors<select value={filters.has_errors === undefined ? '' : String(filters.has_errors)} onChange={(e) => set('has_errors', e.target.value === '' ? undefined : e.target.value === 'true')}><option value="">Any</option><option value="true">Yes</option><option value="false">No</option></select></label><button className="primary" type="submit">Search</button></form>
-      {results.isLoading ? <p role="status">Searching…</p> : results.isError ? <p role="alert" className="error">{results.error.message}</p> : <><p>{results.data!.total} results</p><div className="table-wrap"><table><thead><tr><th>Supplier</th><th>Invoice</th><th>Date</th><th>Total</th><th>Review</th><th>Record</th></tr></thead><tbody>{results.data!.items.map((item: Extraction) => <tr key={item.id}><td>{item.supplier_name_norm ?? display(item.fields.supplier_name)}</td><td>{item.invoice_number_norm ?? display(item.fields.invoice_number)}</td><td>{item.invoice_date ?? '—'}</td><td>{item.total_amount ?? '—'} {item.currency}</td><td>{item.review_status}</td><td><Link to={`/search?extraction_id=${item.id}`}>{item.id.slice(0, 8)}</Link></td></tr>)}</tbody></table></div><div className="pagination"><button disabled={!applied.offset} onClick={() => setApplied({ ...applied, offset: Math.max(0, (applied.offset ?? 0) - 20) })}>Previous</button><button disabled={(applied.offset ?? 0) + 20 >= results.data!.total} onClick={() => setApplied({ ...applied, offset: (applied.offset ?? 0) + 20 })}>Next</button></div></>}
+      {results.isLoading ? <p role="status">Searching…</p> : results.isError ? <p role="alert" className="error">{results.error.message}</p> : <><p>{results.data!.total} results</p><div className="table-wrap"><table><thead><tr><th>Supplier</th><th>Invoice</th><th>Date</th><th>Total</th><th>Review</th><th>Record</th></tr></thead><tbody>{results.data!.items.map((item: Extraction) => <tr key={item.id}><td>{item.status === 'failed' ? 'Extraction failed' : item.supplier_name_norm ?? display(item.fields.supplier_name)}</td><td>{item.status === 'failed' ? 'Extraction failed' : item.invoice_number_norm ?? display(item.fields.invoice_number)}</td><td>{item.status === 'failed' ? 'Extraction failed' : item.invoice_date ?? 'Not found in this invoice.'}</td><td>{item.status === 'failed' ? 'Extraction failed' : `${item.total_amount ?? 'Not found in this invoice.'}${item.currency ? ` ${item.currency}` : ''}`}</td><td>{item.status === 'failed' ? 'Extraction failed' : item.review_status === 'needs_review' ? 'Please review.' : statusLabel(item.review_status)}</td><td><Link to={`/search?extraction_id=${item.id}`}>{item.id.slice(0, 8)}</Link></td></tr>)}</tbody></table></div><div className="pagination"><button disabled={!applied.offset} onClick={() => setApplied({ ...applied, offset: Math.max(0, (applied.offset ?? 0) - 20) })}>Previous</button><button disabled={(applied.offset ?? 0) + 20 >= results.data!.total} onClick={() => setApplied({ ...applied, offset: (applied.offset ?? 0) + 20 })}>Next</button></div></>}
     </section></main>;
 }
 

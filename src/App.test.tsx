@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { cleanup, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { MemoryRouter } from 'react-router-dom';
@@ -14,11 +14,11 @@ vi.mock('./api/client', () => ({
     patchExtraction: vi.fn(), retryExtraction: vi.fn(),
   },
   isTerminalDocument: (status: string) => ['extracted', 'partially_extracted', 'review_required', 'completed', 'failed'].includes(status),
-  ApiError: class ApiError extends Error { constructor(public status: number, message: string) { super(message); } },
+  ApiError: class ApiError extends Error { constructor(public status: number, message: string, public body?: unknown) { super(message); } },
 }));
 
 const doc: DocumentRecord = { id: 'doc-1', original_filename: 'invoice.pdf', file_type: 'pdf', mime_type: 'application/pdf', size_bytes: 123, status: 'completed', page_count: 2, error: null, created_at: '2026-12-20T12:00:00Z', updated_at: '2026-12-20T12:00:00Z' };
-const detail: ExtractionDetail = { id: 'ext-1', segment_id: 'seg-1', record_index: 0, status: 'completed', error_code: null, source: 'llm', fields: { invoice_number: 'INV-7', supplier_name: 'Northstar Ltd', subtotal: '10.00', total: '12.50', currency: 'USD', line_items: [] }, original_fields: null, review_status: 'valid', invoice_number_norm: 'INV-7', supplier_name_norm: 'northstar ltd', invoice_date: '2026-12-18', currency: 'USD', total_amount: '12.50', created_at: '2026-12-20T12:00:00Z', updated_at: '2026-12-20T12:00:00Z', issues: [{ id: 'issue-1', code: 'duplicate_invoice', severity: 'error', field: 'invoice_number', related_extraction_id: 'ext-peer', detail: { group_size: 2 }, created_at: '2026-12-20T12:00:00Z' }] };
+const detail: ExtractionDetail = { id: 'ext-1', segment_id: 'seg-1', record_index: 0, status: 'completed', error_code: null, source: 'llm', fields: { invoice_number: 'INV-7', supplier_name: 'Northstar Ltd', subtotal: '10.00', total: '12.50', currency: 'USD', line_items: [] }, additional_fields: {}, original_fields: null, review_status: 'valid', invoice_number_norm: 'INV-7', supplier_name_norm: 'northstar ltd', invoice_date: '2026-12-18', currency: 'USD', total_amount: '12.50', created_at: '2026-12-20T12:00:00Z', updated_at: '2026-12-20T12:00:00Z', issues: [{ id: 'issue-1', code: 'duplicate_invoice', severity: 'error', field: 'invoice_number', related_extraction_id: 'ext-peer', detail: { group_size: 2 }, created_at: '2026-12-20T12:00:00Z' }] };
 
 const api = vi.mocked(documentApi);
 function renderApp(path = '/') {
@@ -63,7 +63,7 @@ describe('DocuVerify flows', () => {
     renderApp();
     expect(await screen.findByText('queued')).toBeInTheDocument();
     await waitFor(() => expect(api.listDocuments).toHaveBeenCalledTimes(3), { timeout: 7000, interval: 100 });
-    expect(screen.getByText('extracted')).toBeInTheDocument();
+    expect(screen.getByText('Extracted')).toBeInTheDocument();
     expect(api.extractionsForDocument).toHaveBeenCalledTimes(2);
   }, 10000);
 
@@ -71,9 +71,9 @@ describe('DocuVerify flows', () => {
     renderApp('/documents/doc-1');
     expect(await screen.findByText('Invoice segments')).toBeInTheDocument();
     expect(await screen.findByText('header_and_number_found')).toBeInTheDocument();
-    expect(await screen.findByText(/duplicate_invoice/)).toBeInTheDocument();
-    expect(screen.getByRole('link', { name: /Open related extraction/ })).toHaveAttribute('href', '/search?extraction_id=ext-peer');
-    expect(screen.getByText('{"group_size":2}')).toBeInTheDocument();
+    expect(await screen.findByText('This invoice may be a duplicate.')).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: /Open related invoice/ })).toHaveAttribute('href', '/search?extraction_id=ext-peer');
+    expect(screen.queryByText('{"group_size":2}')).not.toBeInTheDocument();
   });
 
   it('polls the document and segments while the document is nonterminal', async () => {
@@ -84,13 +84,13 @@ describe('DocuVerify flows', () => {
     await waitFor(() => expect(api.getDocument).toHaveBeenCalledTimes(3), { timeout: 9000, interval: 100 });
     await waitFor(() => expect(api.segments.mock.calls.length).toBeGreaterThanOrEqual(2), { timeout: 3000, interval: 100 });
     await waitFor(() => expect(api.extractionsForDocument.mock.calls.length).toBeGreaterThanOrEqual(2), { timeout: 6000, interval: 100 });
-    expect(screen.getByText('completed')).toBeInTheDocument();
+    expect(screen.getByText('Complete')).toBeInTheDocument();
   }, 12000);
 
   it('sends only changed manual correction fields and refreshes the detail and issue queries', async () => {
     api.patchExtraction.mockResolvedValue({ ...detail, fields: { ...detail.fields, supplier_name: 'Changed Ltd' }, supplier_name_norm: 'changed ltd', issues: [] });
     renderApp('/documents/doc-1');
-    await screen.findByText(/duplicate_invoice/);
+    await screen.findByText('This invoice may be a duplicate.');
     await userEvent.click(screen.getByRole('button', { name: 'Edit fields' }));
     const supplier = screen.getByRole('textbox', { name: 'supplier name' });
     await userEvent.clear(supplier);
@@ -103,7 +103,7 @@ describe('DocuVerify flows', () => {
   it('sends explicit null when a scalar is cleared', async () => {
     api.patchExtraction.mockResolvedValue({ ...detail, fields: { ...detail.fields, supplier_name: null }, supplier_name_norm: null, issues: [] });
     renderApp('/documents/doc-1');
-    await screen.findByText(/duplicate_invoice/);
+    await screen.findByText('This invoice may be a duplicate.');
     await userEvent.click(screen.getByRole('button', { name: 'Edit fields' }));
     const field = screen.getByRole('textbox', { name: 'supplier name' });
     await userEvent.click(within(field.parentElement!).getByRole('button', { name: 'Clear' }));
@@ -114,7 +114,7 @@ describe('DocuVerify flows', () => {
   it('sends null when an amount input is emptied', async () => {
     api.patchExtraction.mockResolvedValue({ ...detail, fields: { ...detail.fields, total: null }, total_amount: null, issues: [] });
     renderApp('/documents/doc-1');
-    await screen.findByText(/duplicate_invoice/);
+    await screen.findByText('This invoice may be a duplicate.');
     await userEvent.click(screen.getByRole('button', { name: 'Edit fields' }));
     await userEvent.clear(screen.getByRole('textbox', { name: 'total' }));
     await userEvent.click(screen.getByRole('button', { name: 'Save changed fields' }));
@@ -124,7 +124,7 @@ describe('DocuVerify flows', () => {
   it('sends an edited amount as a decimal string', async () => {
     api.patchExtraction.mockResolvedValue({ ...detail, fields: { ...detail.fields, subtotal: '11.25' }, issues: [] });
     renderApp('/documents/doc-1');
-    await screen.findByText(/duplicate_invoice/);
+    await screen.findByText('This invoice may be a duplicate.');
     await userEvent.click(screen.getByRole('button', { name: 'Edit fields' }));
     await userEvent.clear(screen.getByRole('textbox', { name: 'subtotal' }));
     await userEvent.type(screen.getByRole('textbox', { name: 'subtotal' }), '11.25');
@@ -150,12 +150,16 @@ describe('DocuVerify flows', () => {
     await waitFor(() => expect(api.retryExtraction).toHaveBeenCalledWith('doc-1'));
   });
 
-  it('sends a complete replacement list when line items are edited', async () => {
+  it('sends a complete replacement list when line items are edited with table controls', async () => {
     api.patchExtraction.mockResolvedValue({ ...detail, fields: { ...detail.fields, line_items: [{ description: 'Paper', quantity: '2', unit_price: '4.00', amount: '8.00' }] }, issues: [] });
     renderApp('/documents/doc-1');
-    await screen.findByText(/duplicate_invoice/);
+    await screen.findByText('This invoice may be a duplicate.');
     await userEvent.click(screen.getByRole('button', { name: 'Edit fields' }));
-    fireEvent.change(screen.getByRole('textbox', { name: /Line items JSON/ }), { target: { value: '[{"description":"Paper","quantity":"2","unit_price":"4.00","amount":"8.00"}]' } });
+    await userEvent.click(screen.getByRole('button', { name: 'Add line item' }));
+    await userEvent.type(screen.getByRole('textbox', { name: 'line item 1 description' }), 'Paper');
+    await userEvent.type(screen.getByRole('textbox', { name: 'line item 1 quantity' }), '2');
+    await userEvent.type(screen.getByRole('textbox', { name: 'line item 1 unit price' }), '4.00');
+    await userEvent.type(screen.getByRole('textbox', { name: 'line item 1 amount' }), '8.00');
     await userEvent.click(screen.getByRole('button', { name: 'Save changed fields' }));
     await waitFor(() => expect(api.patchExtraction).toHaveBeenCalledWith('ext-1', { line_items: [{ description: 'Paper', quantity: '2', unit_price: '4.00', amount: '8.00' }] }));
   });
@@ -163,11 +167,11 @@ describe('DocuVerify flows', () => {
   it('shows API 422 validation errors beside the manual correction form', async () => {
     api.patchExtraction.mockRejectedValue(new ApiError(422, 'invalid_patch'));
     renderApp('/documents/doc-1');
-    await screen.findByText(/duplicate_invoice/);
+    await screen.findByText('This invoice may be a duplicate.');
     await userEvent.click(screen.getByRole('button', { name: 'Edit fields' }));
     await userEvent.type(screen.getByRole('textbox', { name: 'supplier name' }), 'Corrected');
     await userEvent.click(screen.getByRole('button', { name: 'Save changed fields' }));
-    expect(await screen.findByRole('alert')).toHaveTextContent('Validation error (422): invalid_patch');
+    expect(await screen.findByRole('alert')).toHaveTextContent('One or more values were not accepted. Check the fields and try again.');
   });
 
   it('applies keyword and extraction filters through the real list filter names', async () => {
@@ -186,6 +190,71 @@ it('shows failed extraction status and error even when the document completed', 
  api.extractionsForDocument.mockResolvedValue(extractionList([failed], { pending: 0, completed: 0, failed: 1, skipped: 0 }));
  api.extraction.mockResolvedValue(failed);
  renderApp('/documents/doc-1');
- expect(await screen.findByRole('alert')).toHaveTextContent('Extraction error: llm_unavailable');
- expect(screen.getByText(/review: needs_review/)).toBeInTheDocument();
+ expect(await screen.findByRole('alert')).toHaveTextContent('The extraction service is temporarily unavailable. Try again later.');
+ expect(screen.queryByText('Not found in this invoice.')).not.toBeInTheDocument();
+ expect(screen.queryByText('llm_unavailable')).not.toBeInTheDocument();
+});
+
+it('shows uncertain null values and every distinct conflicting value with review guidance', async () => {
+  const withAdditional = { ...detail, additional_fields: {
+    purchase_order_number: { label: 'Purchase order number', original_labels: ['PO No.'], values: [{ value: null, page: 1, evidence: 'PO number is smudged', confidence: 0.3, status: 'uncertain' as const }] },
+    payment_reference: { label: 'Payment reference', original_labels: ['Reference'], values: [
+      { value: 'REF-A', page: 1, evidence: 'Reference REF-A', confidence: 0.8, status: 'conflicting' as const },
+      { value: 'REF-B', page: 2, evidence: 'Reference REF-B', confidence: 0.7, status: 'conflicting' as const },
+    ] },
+  } };
+  api.extractionsForDocument.mockResolvedValue(extractionList([withAdditional]));
+  api.extraction.mockResolvedValue(withAdditional);
+  renderApp('/documents/doc-1');
+  expect(await screen.findByText('Invoice text: PO number is smudged')).toBeInTheDocument();
+  expect(screen.getByText('REF-A')).toBeInTheDocument();
+  expect(screen.getByText('REF-B')).toBeInTheDocument();
+  expect(screen.getAllByText('Please review.')).toHaveLength(3);
+});
+
+it('renders value-not-found warnings in plain language and never exposes the code', async () => {
+  const warned = { ...detail, issues: [{ ...detail.issues[0], code: 'value_not_found_in_text', field: 'additional_fields[0]' }] };
+  api.extractionsForDocument.mockResolvedValue(extractionList([warned]));
+  api.extraction.mockResolvedValue(warned);
+  renderApp('/documents/doc-1');
+  expect(await screen.findByText('The extracted value could not be matched to the invoice text. Please review.')).toBeInTheDocument();
+  expect(screen.queryByText('value_not_found_in_text')).not.toBeInTheDocument();
+});
+
+it('sends only changed additional keys as list patches and sends null to remove a key', async () => {
+  const withAdditional = { ...detail, additional_fields: {
+    purchase_order_number: { label: 'Purchase order number', original_labels: ['PO No.'], values: [{ value: 'PO-18', page: 1, evidence: 'PO No. PO-18', confidence: 0.9, status: 'found' as const }] },
+    payment_reference: { label: 'Payment reference', original_labels: ['Reference'], values: [{ value: 'REF-4', page: 1, evidence: 'Reference REF-4', confidence: 0.9, status: 'found' as const }] },
+  } };
+  api.extractionsForDocument.mockResolvedValue(extractionList([withAdditional]));
+  api.extraction.mockResolvedValue(withAdditional);
+  api.patchExtraction.mockResolvedValue({ ...withAdditional, additional_fields: { ...withAdditional.additional_fields, purchase_order_number: { ...withAdditional.additional_fields.purchase_order_number, values: [{ value: 'PO-19', page: null, evidence: null, confidence: null, status: 'found' }] } } });
+  renderApp('/documents/doc-1');
+  await screen.findByText('PO-18');
+  await userEvent.click(screen.getByRole('button', { name: 'Edit fields' }));
+  await userEvent.clear(screen.getByRole('textbox', { name: 'additional purchase_order_number' }));
+  await userEvent.type(screen.getByRole('textbox', { name: 'additional purchase_order_number' }), 'PO-19');
+  await userEvent.clear(screen.getByRole('textbox', { name: 'additional payment_reference' }));
+  await userEvent.type(screen.getByRole('textbox', { name: 'additional payment_reference' }), 'REF-5');
+  await userEvent.click(screen.getAllByRole('button', { name: 'Remove field' })[0]);
+  await userEvent.click(screen.getByRole('button', { name: 'Save changed fields' }));
+  await waitFor(() => expect(api.patchExtraction).toHaveBeenCalledWith('ext-1', { additional_fields: [
+    { key: 'payment_reference', value: 'REF-5' },
+    { key: 'purchase_order_number', value: null },
+  ] }));
+});
+
+it('places a 422 additional-field validation message beside the matching control', async () => {
+  const withAdditional = { ...detail, additional_fields: { purchase_order_number: { label: 'Purchase order number', original_labels: ['PO No.'], values: [{ value: 'PO-18', page: 1, evidence: null, confidence: 0.9, status: 'found' as const }] } } };
+  api.extractionsForDocument.mockResolvedValue(extractionList([withAdditional]));
+  api.extraction.mockResolvedValue(withAdditional);
+  api.patchExtraction.mockRejectedValue(new ApiError(422, 'invalid_patch', { detail: 'additional_fields[0].value is invalid' }));
+  renderApp('/documents/doc-1');
+  await screen.findByText('PO-18');
+  await userEvent.click(screen.getByRole('button', { name: 'Edit fields' }));
+  await userEvent.clear(screen.getByRole('textbox', { name: 'additional purchase_order_number' }));
+  await userEvent.type(screen.getByRole('textbox', { name: 'additional purchase_order_number' }), 'A');
+  await userEvent.click(screen.getByRole('button', { name: 'Save changed fields' }));
+  expect(await screen.findByRole('alert')).toHaveTextContent('This value was not accepted. Check it and try again.');
+  expect(screen.queryByText('invalid_patch')).not.toBeInTheDocument();
 });

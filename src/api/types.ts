@@ -17,7 +17,13 @@ export interface UploadOutcome { filename: string; outcome: 'accepted' | 'duplic
 export interface UploadResponse { results: UploadOutcome[] }
 export interface Segment { id: string; document_id: string; segment_index: number; page_start: number; page_end: number; status: string; confidence: string; reasons: string[]; invoice_number_hint: string | null; source: string }
 export interface Issue { id: string; code: string; severity: string; field: string | null; related_extraction_id: string | null; detail: unknown; created_at: string }
-export interface Extraction { id: string; segment_id: string; record_index: number; status: string; error_code: string | null; source: string; fields: Record<string, unknown>; original_fields: Record<string, unknown> | null; review_status: string; invoice_number_norm: string | null; supplier_name_norm: string | null; invoice_date: string | null; currency: string | null; total_amount: string | null; created_at: string; updated_at: string }
+export type AdditionalValueStatus = 'found' | 'uncertain' | 'conflicting';
+export interface AdditionalFieldValue { value: string | number | null; page: number | null; evidence: string | null; confidence: number | null; status: AdditionalValueStatus }
+export interface AdditionalField { label: string; original_labels: string[]; values: AdditionalFieldValue[] }
+export type AdditionalFields = Record<string, AdditionalField>;
+export interface AdditionalFieldPatch { key: string; value: string | number | null; label?: string }
+export interface ExtractionPatch extends Record<string, unknown> { additional_fields?: AdditionalFieldPatch[] }
+export interface Extraction { id: string; segment_id: string; record_index: number; status: string; error_code: string | null; source: string; fields: Record<string, unknown>; additional_fields: AdditionalFields; original_fields: Record<string, unknown> | null; review_status: string; invoice_number_norm: string | null; supplier_name_norm: string | null; invoice_date: string | null; currency: string | null; total_amount: string | null; created_at: string; updated_at: string }
 export interface ExtractionDetail extends Extraction { issues: Issue[] }
 export interface ExtractionList { items: Extraction[]; total: number; limit: number; offset: number; summary?: Record<string, number> }
 export interface ApiErrorPayload { error?: string; detail?: unknown }
