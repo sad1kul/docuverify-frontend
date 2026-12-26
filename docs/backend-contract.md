@@ -24,7 +24,41 @@ Dynamic fields are returned in `additional_fields`, keyed by normalized field na
 
 Each `values` entry is rendered separately with its evidence and page when present. `uncertain` and `conflicting` values are marked “Please review.” An uncertain value may be null; that entry still appears with its evidence and review message. Every distinct conflicting value is displayed.
 
-Issues arrive in `issues[]`. The `value_not_found_in_text` code is emitted by backend grounding validation when an extracted value does not match the invoice text. The frontend translates it to “The extracted value could not be matched to the invoice text. Please review.” It does not display the code. Other issue codes are also translated to readable notes; arbitrary object details are not rendered as raw JSON.
+Issues arrive in `issues[]` with a stable `code`, `severity`, nullable `field`, `detail`, and optional related extraction ID. The frontend groups field issues by their field key, line-item issues by row and field, and issues without one field into invoice-level cards. It merges distinct codes for each field and removes duplicate field/code pairs. Error severity is labeled “Needs fixing”; warning severity is labeled “Please review”.
+
+Line-item `field` values use `line_items[index].field`. Additional-field grounding issues keep their `additional_fields[index]` path and include the normalized stored key in `detail.additional_field_key`. Older records without that detail key are shown as invoice-level cards. Their fallback wording is “An additional field could not be matched to the invoice text.”
+
+## Review issue wording contract
+
+The committed issue-code fixture is `src/backendContractFixtures.ts`; `src/reviewIssues.test.ts` checks that every fixture code has a wording entry. The rendering source of truth is `issueWording` in `src/reviewIssues.ts`. Update the fixture, its wording, this table, and the test together when the backend code list changes. Unknown codes use a safe last-resort sentence and are logged to the browser console; the code itself is never rendered.
+
+| Code | Severity | Field/context | Frontend wording |
+|---|---|---|---|
+| `missing_required_field` | error | Field key; current value is in `fields` | “No {field} was found.” |
+| `invalid_currency` | error | `currency`; no issue detail | “The currency code is not recognized.” |
+| `totals_mismatch` | error | Invoice-level; computed total, stated total, difference | Reports the supplied totals and difference. |
+| `line_items_sum_mismatch` | error | Invoice-level; line sum, subtotal, difference, tolerance | Reports the supplied sum, subtotal, difference, and tolerance. |
+| `duplicate_invoice` | error | Invoice-level; related record ID and group size | “This invoice matches another record.” Includes “Compare the linked invoice” when a related ID is available. |
+| `duplicate_invoice_value_mismatch` | error | Invoice-level; booleans for differing total, currency, and date | Lists the differing components in readable words. |
+| `missing_customer_name` | warning | `customer_name`; no issue detail | “No customer name was found.” |
+| `line_amount_mismatch` | warning | `line_items[index].amount`; expected, actual, difference | Reports the supplied amount values and difference. |
+| `negative_amount` | warning | Amount field; current value is in extraction fields | “This amount is negative.” |
+| `ambiguous_date` | warning | `invoice_date`; no issue detail | “The invoice date could not be interpreted consistently. Please review the date on the invoice.” |
+| `value_not_found_in_text` | warning | Field path; additional fields also carry `detail.additional_field_key` | “The extracted value could not be matched to the invoice text.” |
+| `segment_partially_sent` | warning | Invoice-level; pages sent, total pages, truncated pages | Reports those supplied page counts. |
+| `low_ocr_confidence` | warning | Invoice-level; average and threshold percentages | Reports the supplied percentages. |
+| `segment_needs_review` | warning | Invoice-level; no reason detail | “This invoice needs a manual check before you rely on it.” This wording is necessarily broad because the backend supplies no reason. |
+
+Extraction failures are separate from review issues. `backendExtractionFailureCodes` in `src/backendContractFixtures.ts` lists them, and `extractionFailureWording` in `src/reviewIssues.ts` is their wording source. The test requires the fixture and wording keys to match. They show no field cards. A retry hint appears only where the existing document-scoped retry action is available.
+
+| Extraction failure code | Frontend wording |
+|---|---|
+| `llm_invalid_response` | “The invoice data could not be read reliably.” |
+| `llm_rate_limited` | “The extraction service is currently rate-limited.” |
+| `llm_unavailable` | “The extraction service is temporarily unavailable.” |
+| `llm_timeout` | “The extraction took too long to finish.” |
+| `segment_too_large` | “This invoice section was too large to process.” |
+| `too_many_records` | “This document contains more invoice records than can be processed at once.” |
 
 ## Corrections
 

@@ -70,9 +70,12 @@ describe('DocuVerify flows', () => {
   it('shows segment, extraction fields, validation issues and a related duplicate peer', async () => {
     renderApp('/documents/doc-1');
     expect(await screen.findByText('Invoice segments')).toBeInTheDocument();
-    expect(await screen.findByText('header_and_number_found')).toBeInTheDocument();
-    expect(await screen.findByText('This invoice may be a duplicate.')).toBeInTheDocument();
-    expect(screen.getByRole('link', { name: /Open related invoice/ })).toHaveAttribute('href', '/search?extraction_id=ext-peer');
+    expect(await screen.findByText('header and number found')).toBeInTheDocument();
+    expect(await screen.findByText('This invoice matches another record. Compare the linked invoice.')).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: 'Compare the linked invoice' })).toHaveAttribute('href', '/search?extraction_id=ext-peer');
+    expect(screen.getByText('Needs fixing')).toBeInTheDocument();
+    await userEvent.click(screen.getByRole('button', { name: 'Edit manually' }));
+    expect(screen.getByRole('textbox', { name: 'invoice number' })).toHaveFocus();
     expect(screen.queryByText('{"group_size":2}')).not.toBeInTheDocument();
   });
 
@@ -90,7 +93,7 @@ describe('DocuVerify flows', () => {
   it('sends only changed manual correction fields and refreshes the detail and issue queries', async () => {
     api.patchExtraction.mockResolvedValue({ ...detail, fields: { ...detail.fields, supplier_name: 'Changed Ltd' }, supplier_name_norm: 'changed ltd', issues: [] });
     renderApp('/documents/doc-1');
-    await screen.findByText('This invoice may be a duplicate.');
+    await screen.findByText('This invoice matches another record. Compare the linked invoice.');
     await userEvent.click(screen.getByRole('button', { name: 'Edit fields' }));
     const supplier = screen.getByRole('textbox', { name: 'supplier name' });
     await userEvent.clear(supplier);
@@ -103,7 +106,7 @@ describe('DocuVerify flows', () => {
   it('sends explicit null when a scalar is cleared', async () => {
     api.patchExtraction.mockResolvedValue({ ...detail, fields: { ...detail.fields, supplier_name: null }, supplier_name_norm: null, issues: [] });
     renderApp('/documents/doc-1');
-    await screen.findByText('This invoice may be a duplicate.');
+    await screen.findByText('This invoice matches another record. Compare the linked invoice.');
     await userEvent.click(screen.getByRole('button', { name: 'Edit fields' }));
     const field = screen.getByRole('textbox', { name: 'supplier name' });
     await userEvent.click(within(field.parentElement!).getByRole('button', { name: 'Clear' }));
@@ -114,7 +117,7 @@ describe('DocuVerify flows', () => {
   it('sends null when an amount input is emptied', async () => {
     api.patchExtraction.mockResolvedValue({ ...detail, fields: { ...detail.fields, total: null }, total_amount: null, issues: [] });
     renderApp('/documents/doc-1');
-    await screen.findByText('This invoice may be a duplicate.');
+    await screen.findByText('This invoice matches another record. Compare the linked invoice.');
     await userEvent.click(screen.getByRole('button', { name: 'Edit fields' }));
     await userEvent.clear(screen.getByRole('textbox', { name: 'total' }));
     await userEvent.click(screen.getByRole('button', { name: 'Save changed fields' }));
@@ -124,7 +127,7 @@ describe('DocuVerify flows', () => {
   it('sends an edited amount as a decimal string', async () => {
     api.patchExtraction.mockResolvedValue({ ...detail, fields: { ...detail.fields, subtotal: '11.25' }, issues: [] });
     renderApp('/documents/doc-1');
-    await screen.findByText('This invoice may be a duplicate.');
+    await screen.findByText('This invoice matches another record. Compare the linked invoice.');
     await userEvent.click(screen.getByRole('button', { name: 'Edit fields' }));
     await userEvent.clear(screen.getByRole('textbox', { name: 'subtotal' }));
     await userEvent.type(screen.getByRole('textbox', { name: 'subtotal' }), '11.25');
@@ -153,7 +156,7 @@ describe('DocuVerify flows', () => {
   it('sends a complete replacement list when line items are edited with table controls', async () => {
     api.patchExtraction.mockResolvedValue({ ...detail, fields: { ...detail.fields, line_items: [{ description: 'Paper', quantity: '2', unit_price: '4.00', amount: '8.00' }] }, issues: [] });
     renderApp('/documents/doc-1');
-    await screen.findByText('This invoice may be a duplicate.');
+    await screen.findByText('This invoice matches another record. Compare the linked invoice.');
     await userEvent.click(screen.getByRole('button', { name: 'Edit fields' }));
     await userEvent.click(screen.getByRole('button', { name: 'Add line item' }));
     await userEvent.type(screen.getByRole('textbox', { name: 'line item 1 description' }), 'Paper');
@@ -167,7 +170,7 @@ describe('DocuVerify flows', () => {
   it('shows API 422 validation errors beside the manual correction form', async () => {
     api.patchExtraction.mockRejectedValue(new ApiError(422, 'invalid_patch'));
     renderApp('/documents/doc-1');
-    await screen.findByText('This invoice may be a duplicate.');
+    await screen.findByText('This invoice matches another record. Compare the linked invoice.');
     await userEvent.click(screen.getByRole('button', { name: 'Edit fields' }));
     await userEvent.type(screen.getByRole('textbox', { name: 'supplier name' }), 'Corrected');
     await userEvent.click(screen.getByRole('button', { name: 'Save changed fields' }));
@@ -190,9 +193,29 @@ it('shows failed extraction status and error even when the document completed', 
  api.extractionsForDocument.mockResolvedValue(extractionList([failed], { pending: 0, completed: 0, failed: 1, skipped: 0 }));
  api.extraction.mockResolvedValue(failed);
  renderApp('/documents/doc-1');
- expect(await screen.findByRole('alert')).toHaveTextContent('The extraction service is temporarily unavailable. Try again later.');
+ expect(await screen.findByRole('alert')).toHaveTextContent('The extraction service is temporarily unavailable.');
  expect(screen.queryByText('Not found in this invoice.')).not.toBeInTheDocument();
  expect(screen.queryByText('llm_unavailable')).not.toBeInTheDocument();
+ expect(screen.queryByRole('region', { name: 'Invoice review cards' })).not.toBeInTheDocument();
+});
+
+it('shows skipped extraction failures without a retry hint or field review cards', async () => {
+ const skipped = { ...detail, status: 'skipped', error_code: 'too_many_records', fields: {}, issues: [] };
+ api.extractionsForDocument.mockResolvedValue(extractionList([skipped], { pending: 0, completed: 0, failed: 0, skipped: 1 }));
+ api.extraction.mockResolvedValue(skipped);
+ renderApp('/documents/doc-1');
+ expect(await screen.findByRole('alert')).toHaveTextContent('This document contains more invoice records than can be processed at once.');
+ expect(screen.queryByText('Use “Retry failed extraction” to try again.')).not.toBeInTheDocument();
+ expect(screen.queryByRole('region', { name: 'Invoice review cards' })).not.toBeInTheDocument();
+});
+
+it('shows no retry hint for a failed extraction when no retry action is available', async () => {
+ const failed = { ...detail, status: 'failed', error_code: 'llm_timeout', fields: {}, issues: [] };
+ api.extraction.mockResolvedValue(failed);
+ renderApp('/search?extraction_id=ext-1');
+ expect(await screen.findByRole('alert')).toHaveTextContent('The extraction took too long to finish.');
+ expect(screen.queryByText('Use “Retry failed extraction” to try again.')).not.toBeInTheDocument();
+ expect(screen.queryByRole('button', { name: 'Retry failed extraction' })).not.toBeInTheDocument();
 });
 
 it('shows uncertain null values and every distinct conflicting value with review guidance', async () => {
@@ -213,12 +236,31 @@ it('shows uncertain null values and every distinct conflicting value with review
 });
 
 it('renders value-not-found warnings in plain language and never exposes the code', async () => {
-  const warned = { ...detail, issues: [{ ...detail.issues[0], code: 'value_not_found_in_text', field: 'additional_fields[0]' }] };
+  const warned = { ...detail,
+    additional_fields: { purchase_order_number: { label: 'Purchase order number', original_labels: ['PO No.'], values: [{ value: null, page: 1, evidence: 'PO No. unclear', confidence: 0.2, status: 'uncertain' as const }] } },
+    issues: [{ ...detail.issues[0], code: 'value_not_found_in_text', field: 'additional_fields[0]', detail: { additional_field_key: 'purchase_order_number' } }],
+  };
   api.extractionsForDocument.mockResolvedValue(extractionList([warned]));
   api.extraction.mockResolvedValue(warned);
   renderApp('/documents/doc-1');
-  expect(await screen.findByText('The extracted value could not be matched to the invoice text. Please review.')).toBeInTheDocument();
+  expect(await screen.findByText('The extracted value could not be matched to the invoice text.')).toBeInTheDocument();
+  expect(screen.getByRole('heading', { name: 'Purchase order number is missing' })).toBeInTheDocument();
+  await userEvent.click(screen.getByRole('button', { name: 'Edit manually' }));
+  expect(screen.getByRole('textbox', { name: 'additional purchase_order_number' })).toHaveFocus();
   expect(screen.queryByText('value_not_found_in_text')).not.toBeInTheDocument();
+});
+
+it('renders markup-like invoice values as plain text in review cards', async () => {
+  const markup = '<img src=x onerror=alert(1)>';
+  const withIssue = { ...detail, fields: { ...detail.fields, invoice_date: markup }, issues: [
+    { ...detail.issues[0], code: 'ambiguous_date', field: 'invoice_date', related_extraction_id: null },
+  ] };
+  api.extractionsForDocument.mockResolvedValue(extractionList([withIssue]));
+  api.extraction.mockResolvedValue(withIssue);
+  renderApp('/documents/doc-1');
+  expect(await screen.findByRole('heading', { name: 'Invoice date needs review' })).toBeInTheDocument();
+  expect(screen.getAllByText(markup)).toHaveLength(2);
+  expect(screen.queryByRole('img')).not.toBeInTheDocument();
 });
 
 it('sends only changed additional keys as list patches and sends null to remove a key', async () => {
