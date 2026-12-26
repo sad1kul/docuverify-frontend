@@ -1,5 +1,8 @@
 export type DocumentStatus = 'uploaded' | 'queued' | 'inspecting' | 'inspected' | 'extracting' | 'extracted' | 'partially_extracted' | 'validating' | 'review_required' | 'completed' | 'failed';
 
+export type ProcessingOutcome = 'extracted' | 'no_invoice_detected' | 'failed' | 'partially_extracted';
+export type ActiveStage = 'inspecting' | 'segmenting' | 'extracting';
+
 export interface DocumentRecord {
   id: string;
   original_filename: string;
@@ -7,6 +10,8 @@ export interface DocumentRecord {
   mime_type: string;
   size_bytes: number;
   status: DocumentStatus;
+  processing_outcome?: ProcessingOutcome | null;
+  active_stage?: ActiveStage | null;
   page_count: number | null;
   error: string | null;
   created_at: string;

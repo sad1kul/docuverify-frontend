@@ -1,6 +1,16 @@
 # Backend contract used by the frontend
 
-This frontend targets the backend contract at commit `7954f5fe745c091ac672e94790058366fd713fc2`. The browser uses the FastAPI routes through the Vite `/api` proxy and does not connect directly to a database or model provider.
+The browser uses the FastAPI routes through the Vite `/api` proxy and does not connect directly to a database or model provider. This branch adds the processing-state contract alongside the existing review-card and invoice-field contracts.
+
+## Document lifecycle and progress
+
+`document.status` retains its existing inventory: `uploaded`, `queued`, `inspecting`, `inspected`, `extracting`, `extracted`, `partially_extracted`, `validating`, `review_required`, `completed`, and `failed`. `processing_outcome` is independently null until terminal, then `extracted`, `no_invoice_detected`, `partially_extracted`, or `failed`. `active_stage` names the current pipeline phase. It is null while initial inspection waits in the queue; it reflects actual inspection, page-extraction, or segmentation work while those phases run; and it remains `extracting` while the follow-up field-extraction job is queued or running. Clear it when the document's field records reach a terminal state or when processing fails.
+
+The UI polls while status is queued/active or `active_stage` is non-null. It stops when `processing_outcome` is non-null, or when a legacy terminal status (`extracted`, `partially_extracted`, `review_required`, `completed`, or `failed`) arrives with `active_stage: null`. Missing outcome and stage fields are treated as null for older responses. A processing document shows its current stage when supplied and does not show empty segment or extraction panels until processing ends.
+
+When `processing_outcome` is `no_invoice_detected`, the detail view explains that no invoice structure was detected and that non-invoice documents such as task briefs, contracts, and resumes produce no extraction records. It offers the deliberate `Rescan document` action and does not offer ordinary retry. Worker, OCR, and segmentation failures retain the distinct error state and retry action.
+
+`POST /api/v1/documents/{id}/rescan` starts a full inspection/extraction pass only after a user action. A request during queued or active inspection, page extraction, or field extraction returns HTTP 409; the UI keeps the action disabled while its request is pending and surfaces a 409 as a readable conflict. The partial unique index permits at most one active field-extraction job per document. Field-record aggregation covers sibling extraction records handled by that one job, not multiple concurrent field-extraction jobs. Retry remains `POST /api/v1/documents/{id}/retry` and is reserved for failed or partial document processing.
 
 ## Extraction detail
 
@@ -81,9 +91,10 @@ A non-null value replaces the stored values for that key; null removes the key. 
 - `GET /api/v1/documents?limit=20&offset=0`: paged document list.
 - `GET /api/v1/documents/{id}`: document detail.
 - `POST /api/v1/documents/{id}/retry`: retry document processing.
+- `POST /api/v1/documents/{id}/rescan`: deliberately rescan a terminal document; 409 means processing is already in progress.
 - `GET /api/v1/documents/{id}/segments?limit=100&offset=0`: segment boundaries.
 - `GET /api/v1/documents/{id}/extractions?limit=100&offset=0`: extraction records and pending/completed/failed/skipped summary.
 - `GET /api/v1/extractions`: standard extraction filters, including `q` for normalized supplier and invoice number prefixes.
 - `POST /api/v1/documents/{id}/extraction/retry`: retry failed extraction records for the document.
 
-The UI polls while processing is pending. It keeps document, extraction, and review states distinct and surfaces retry conflicts as readable messages. UI tests use mocked API responses; the app has no separate runtime mock mode.
+The UI keeps document, extraction, and review states distinct and surfaces retry/rescan conflicts as readable messages. UI tests use mocked API responses; the app has no separate runtime mock mode.

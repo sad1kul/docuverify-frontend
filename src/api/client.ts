@@ -41,6 +41,7 @@ export const documentApi = {
     });
   },
   retryDocument(id: string) { return request(`/api/v1/documents/${encodeURIComponent(id)}/retry`, { method: 'POST' }); },
+  rescanDocument(id: string) { return request(`/api/v1/documents/${encodeURIComponent(id)}/rescan`, { method: 'POST' }); },
   segments(id: string) { return request<Segment[]>(`/api/v1/documents/${encodeURIComponent(id)}/segments?limit=100&offset=0`); },
   extractionsForDocument(id: string) { return request<ExtractionList>(`/api/v1/documents/${encodeURIComponent(id)}/extractions?limit=100&offset=0`); },
   extraction(id: string) { return request<ExtractionDetail>(`/api/v1/extractions/${encodeURIComponent(id)}`); },
@@ -51,4 +52,9 @@ export const documentApi = {
   retryExtraction(documentId: string) { return request(`/api/v1/documents/${encodeURIComponent(documentId)}/extraction/retry`, { method: 'POST' }); },
 };
 
-export const isTerminalDocument = (status: string) => ['extracted', 'partially_extracted', 'review_required', 'completed', 'failed'].includes(status);
+const terminalStatuses = ['extracted', 'partially_extracted', 'review_required', 'completed', 'failed'];
+export const isTerminalDocument = (
+  status: string,
+  activeStage?: string | null,
+  processingOutcome?: string | null,
+) => Boolean(processingOutcome) || (!activeStage && terminalStatuses.includes(status));

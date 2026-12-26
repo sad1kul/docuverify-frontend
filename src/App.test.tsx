@@ -1,4 +1,4 @@
-import { cleanup, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { MemoryRouter } from 'react-router-dom';
@@ -9,11 +9,11 @@ import type { DocumentRecord, Extraction, ExtractionDetail } from './api/types';
 
 vi.mock('./api/client', () => ({
   documentApi: {
-    listDocuments: vi.fn(), getDocument: vi.fn(), upload: vi.fn(), retryDocument: vi.fn(),
+    listDocuments: vi.fn(), getDocument: vi.fn(), upload: vi.fn(), retryDocument: vi.fn(), rescanDocument: vi.fn(),
     segments: vi.fn(), extractionsForDocument: vi.fn(), extraction: vi.fn(), search: vi.fn(),
     patchExtraction: vi.fn(), retryExtraction: vi.fn(),
   },
-  isTerminalDocument: (status: string) => ['extracted', 'partially_extracted', 'review_required', 'completed', 'failed'].includes(status),
+  isTerminalDocument: (status: string, activeStage?: string | null, processingOutcome?: string | null) => Boolean(processingOutcome) || (!activeStage && ['extracted', 'partially_extracted', 'review_required', 'completed', 'failed'].includes(status)),
   ApiError: class ApiError extends Error { constructor(public status: number, message: string, public body?: unknown) { super(message); } },
 }));
 
@@ -66,6 +66,42 @@ describe('DocuVerify flows', () => {
     expect(screen.getByText('Extracted')).toBeInTheDocument();
     expect(api.extractionsForDocument).toHaveBeenCalledTimes(2);
   }, 10000);
+
+  it('shows real progress and hides empty result panels while processing', async () => {
+    api.getDocument.mockResolvedValue({ ...doc, status: 'extracting', active_stage: 'segmenting' });
+    api.segments.mockRejectedValue(new Error('segments unavailable'));
+    api.extractionsForDocument.mockRejectedValue(new Error('records unavailable'));
+    renderApp('/documents/doc-1');
+    expect(await screen.findByText('Current stage: segmenting')).toBeInTheDocument();
+    expect(screen.queryByText('Invoice segments')).not.toBeInTheDocument();
+    expect(screen.queryByText('Extraction records')).not.toBeInTheDocument();
+    expect(screen.queryByText('No segments.')).not.toBeInTheDocument();
+    expect(screen.queryByText('No extraction records.')).not.toBeInTheDocument();
+  });
+
+  it('shows the no-invoice notice and deliberately requests a rescan', async () => {
+    api.getDocument.mockResolvedValue({ ...doc, status: 'extracted', processing_outcome: 'no_invoice_detected' });
+    api.rescanDocument.mockResolvedValue({});
+    renderApp('/documents/doc-1');
+    expect(await screen.findByText('No invoice structure detected in this document.')).toBeInTheDocument();
+    expect(screen.getByText(/task briefs, contracts, and resumes do not produce extraction records/)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Retry document' })).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole('button', { name: 'Rescan document' }));
+    await waitFor(() => expect(api.rescanDocument).toHaveBeenCalledWith('doc-1'));
+  });
+
+  it('surfaces a rescan 409 conflict and disables the action while the request is pending', async () => {
+    api.getDocument.mockResolvedValue({ ...doc, status: 'extracted', processing_outcome: 'no_invoice_detected' });
+    let rejectRequest: (cause: unknown) => void = () => undefined;
+    api.rescanDocument.mockReturnValue(new Promise((_resolve, reject) => { rejectRequest = reject; }));
+    renderApp('/documents/doc-1');
+    const rescan = await screen.findByRole('button', { name: 'Rescan document' });
+    await userEvent.click(rescan);
+    expect(rescan).toBeDisabled();
+    await act(async () => rejectRequest(new ApiError(409, 'Processing is already in progress')));
+    expect(await screen.findByText(/Processing is already in progress/)).toBeInTheDocument();
+    expect(api.rescanDocument).toHaveBeenCalledWith('doc-1');
+  });
 
   it('shows segment, extraction fields, validation issues and a related duplicate peer', async () => {
     renderApp('/documents/doc-1');
