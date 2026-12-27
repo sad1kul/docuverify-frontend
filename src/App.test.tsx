@@ -18,7 +18,7 @@ vi.mock('./api/client', () => ({
 }));
 
 const doc: DocumentRecord = { id: 'doc-1', original_filename: 'invoice.pdf', file_type: 'pdf', mime_type: 'application/pdf', size_bytes: 123, status: 'completed', page_count: 2, error: null, created_at: '2026-12-20T12:00:00Z', updated_at: '2026-12-20T12:00:00Z' };
-const detail: ExtractionDetail = { id: 'ext-1', segment_id: 'seg-1', record_index: 0, status: 'completed', error_code: null, source: 'llm', fields: { invoice_number: 'INV-7', supplier_name: 'Northstar Ltd', subtotal: '10.00', total: '12.50', currency: 'USD', line_items: [] }, additional_fields: {}, original_fields: null, review_status: 'valid', invoice_number_norm: 'INV-7', supplier_name_norm: 'northstar ltd', invoice_date: '2026-12-18', currency: 'USD', total_amount: '12.50', created_at: '2026-12-20T12:00:00Z', updated_at: '2026-12-20T12:00:00Z', issues: [{ id: 'issue-1', code: 'duplicate_invoice', severity: 'error', field: 'invoice_number', related_extraction_id: 'ext-peer', detail: { group_size: 2 }, created_at: '2026-12-20T12:00:00Z' }] };
+const detail: ExtractionDetail = { id: 'ext-1', segment_id: 'seg-1', record_index: 0, status: 'completed', error_code: null, source: 'llm', fields: { invoice_number: 'INV-7', supplier_name: 'Northstar Ltd', subtotal: '10.00', total: '12.50', currency: 'USD', line_items: [] }, additional_fields: {}, original_fields: null, review_status: 'valid', invoice_number_norm: 'INV-7', supplier_name_norm: 'northstar ltd', invoice_date: '2026-12-18', currency: 'USD', total_amount: '12.50', created_at: '2026-12-20T12:00:00Z', updated_at: '2026-12-20T12:00:00Z', issues: [{ id: 'issue-1', code: 'duplicate_invoice', severity: 'error', field: 'invoice_number', related_extraction_id: 'ext-peer', detail: { group_size: 2 }, created_at: '2026-12-20T12:00:00Z' }], suggestions: [] };
 
 const api = vi.mocked(documentApi);
 function renderApp(path = '/') {
@@ -40,6 +40,41 @@ beforeEach(() => {
 afterEach(cleanup);
 
 describe('DocuVerify flows', () => {
+  it('shows distinct warning and computed suggestions and lets the user ignore one', async () => {
+    api.extraction.mockResolvedValue({ ...detail, suggestions: [
+      { rule_id: 'date.due_before_invoice', field_key: 'due_date', current_value: '2026-12-01', proposed_value: null, reason: 'Due date is earlier.', kind: 'warning' },
+      { rule_id: 'arithmetic.total', field_key: 'total', current_value: '12.50', proposed_value: null, reason: 'Computed total is 12.00.', kind: 'computed_comparison' },
+    ] });
+    renderApp('/documents/doc-1');
+    expect(await screen.findByText('Warning: due date')).toBeInTheDocument();
+    expect(screen.getByText('Computed: total')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Apply' })).not.toBeInTheDocument();
+    await userEvent.click(within(screen.getByText('Warning: due date').closest('article')!).getByRole('button', { name: 'Ignore' }));
+    expect(screen.queryByText('Warning: due date')).not.toBeInTheDocument();
+  });
+
+  it('refreshes stale suggestion values and does not PATCH', async () => {
+    const stale = { ...detail, suggestions: [{ rule_id: 'arithmetic.total', field_key: 'total', current_value: '12.50', proposed_value: '12.00', reason: 'Subtotal plus tax.', kind: 'suggestion' as const }] };
+    api.extraction.mockResolvedValue(stale);
+    renderApp('/documents/doc-1');
+    await screen.findByText('Suggestion: total');
+    api.extraction.mockResolvedValueOnce({ ...stale, fields: { ...stale.fields, total: '13.00' }, total_amount: '13.00', suggestions: [] });
+    await userEvent.click(screen.getByRole('button', { name: 'Apply' }));
+    expect(await screen.findByRole('status')).toHaveTextContent('This value changed. Suggestions were refreshed');
+    expect(api.patchExtraction).not.toHaveBeenCalled();
+  });
+
+  it('applies one suggested field through PATCH after a fresh value check', async () => {
+    const suggestion = { rule_id: 'arithmetic.total', field_key: 'total', current_value: '12.50', proposed_value: '12.00', reason: 'Subtotal plus tax.', kind: 'suggestion' as const };
+    const current = { ...detail, suggestions: [suggestion] };
+    api.extraction.mockResolvedValue(current);
+    api.patchExtraction.mockResolvedValue({ ...current, fields: { ...current.fields, total: '12.00' }, total_amount: '12.00', suggestions: [] });
+    renderApp('/documents/doc-1');
+    await screen.findByText('Suggestion: total');
+    await userEvent.click(screen.getByRole('button', { name: 'Apply' }));
+    await waitFor(() => expect(api.patchExtraction).toHaveBeenCalledWith('ext-1', { total: '12.00' }));
+  });
+
   it('uploads several files and shows the accepted and duplicate outcomes with the existing document link', async () => {
     api.upload.mockResolvedValue({ results: [
       { filename: 'new.pdf', outcome: 'accepted', http_status: 202, document_id: 'new-id', processing_job_id: 'job-1', status: 'queued', error: null },
