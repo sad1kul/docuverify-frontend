@@ -31,6 +31,9 @@ export interface ExtractionPatch extends Record<string, unknown> { additional_fi
 export interface Extraction { id: string; segment_id: string; record_index: number; status: string; error_code: string | null; source: string; fields: Record<string, unknown>; additional_fields: AdditionalFields; original_fields: Record<string, unknown> | null; review_status: string; invoice_number_norm: string | null; supplier_name_norm: string | null; invoice_date: string | null; currency: string | null; total_amount: string | null; created_at: string; updated_at: string }
 export type SuggestionKind = 'suggestion' | 'computed_comparison' | 'warning';
 export interface ExtractionSuggestion { rule_id: string; field_key: string; current_value: unknown; proposed_value: unknown; reason: string; kind: SuggestionKind }
+export type AiConfidence = 'low' | 'medium' | 'high';
+export interface AiSuggestionItem { field_key: string; current_value: unknown; proposed_value: unknown; reason: string; confidence: AiConfidence; evidence: string; applicable: boolean }
+export interface AiSuggestionsResponse { items: AiSuggestionItem[]; dropped_count: number; model: string }
 export interface ExtractionDetail extends Extraction { issues: Issue[]; suggestions: ExtractionSuggestion[] }
 export interface ExtractionList { items: Extraction[]; total: number; limit: number; offset: number; summary?: Record<string, number> }
 export interface ApiErrorPayload { error?: string; detail?: unknown }

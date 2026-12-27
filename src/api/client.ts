@@ -1,4 +1,4 @@
-import type { DocumentList, DocumentRecord, ExtractionDetail, ExtractionFilters, ExtractionList, ExtractionPatch, Segment, UploadResponse } from './types';
+import type { AiSuggestionsResponse, DocumentList, DocumentRecord, ExtractionDetail, ExtractionFilters, ExtractionList, ExtractionPatch, Segment, UploadResponse } from './types';
 
 export class ApiError extends Error {
   constructor(public status: number, message: string, public body?: unknown) { super(message); this.name = 'ApiError'; }
@@ -48,6 +48,9 @@ export const documentApi = {
   search(filters: ExtractionFilters) { return request<ExtractionList>(`/api/v1/extractions?${query({ ...filters })}`); },
   patchExtraction(id: string, patch: ExtractionPatch) {
     return request<ExtractionDetail>(`/api/v1/extractions/${encodeURIComponent(id)}`, { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify(patch) });
+  },
+  requestAiSuggestions(id: string) {
+    return request<AiSuggestionsResponse>(`/api/v1/extractions/${encodeURIComponent(id)}/ai-suggestions`, { method: 'POST' });
   },
   retryExtraction(documentId: string) { return request(`/api/v1/documents/${encodeURIComponent(documentId)}/extraction/retry`, { method: 'POST' }); },
 };

@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link, NavLink, Route, Routes, useLocation, useNavigate, useParams } from 'react-router-dom';
 import { ApiError, documentApi, isTerminalDocument } from './api/client';
-import type { AdditionalFieldValue, DocumentRecord, Extraction, ExtractionDetail, ExtractionFilters, ExtractionPatch, ExtractionSuggestion, Segment, UploadOutcome } from './api/types';
+import type { AdditionalFieldValue, AiSuggestionItem, DocumentRecord, Extraction, ExtractionDetail, ExtractionFilters, ExtractionPatch, ExtractionSuggestion, Segment, UploadOutcome } from './api/types';
 import { buildReviewCards, canEditReviewCard, extractionFailureMessage, focusTargetForCard, type ReviewCard } from './reviewIssues';
 
 const pollMs = 2500;
@@ -127,12 +127,28 @@ function suggestionValue(record: ExtractionDetail, field: string) {
 function suggestionKey(item: ExtractionSuggestion) {
   return JSON.stringify([item.rule_id, item.field_key, item.proposed_value]);
 }
+function aiSuggestionKey(item: AiSuggestionItem) {
+  return JSON.stringify(['ai', item.field_key, item.proposed_value]);
+}
 function SuggestionView({ item, ignored, onIgnore, onApply, busy }: { item: ExtractionSuggestion; ignored: boolean; onIgnore: () => void; onApply: () => void; busy: boolean }) {
   if (ignored) return null;
   const label = item.kind === 'computed_comparison' ? 'Computed' : item.kind === 'warning' ? 'Warning' : 'Suggestion';
   return <article className={`rule-suggestion rule-suggestion-${item.kind}`}>
     <div><strong>{label}: {titleCase(item.field_key)}</strong><p>{item.reason}</p>{item.proposed_value !== null && <p>Proposed value: {String(item.proposed_value)}</p>}</div>
     <div className="suggestion-actions">{item.kind === 'suggestion' && item.proposed_value !== null && <button type="button" disabled={busy} onClick={onApply}>Apply</button>}<button type="button" onClick={onIgnore}>Ignore</button></div>
+  </article>;
+}
+function AiSuggestionView({ item, ignored, onIgnore, onApply, busy }: { item: AiSuggestionItem; ignored: boolean; onIgnore: () => void; onApply: () => void; busy: boolean }) {
+  if (ignored) return null;
+  return <article className="ai-suggestion">
+    <div>
+      <strong>AI suggestion: {titleCase(item.field_key)}</strong> <span className={`ai-confidence ai-confidence-${item.confidence}`}>Confidence: {item.confidence}</span>
+      <p>{item.reason}</p>
+      {item.proposed_value !== null && <p>Proposed value: {String(item.proposed_value)}</p>}
+      <blockquote className="ai-evidence">Evidence: {item.evidence}</blockquote>
+      {!item.applicable && <small className="ai-readonly">Read-only (manually edited field)</small>}
+    </div>
+    <div className="suggestion-actions">{item.applicable && <button type="button" disabled={busy} onClick={onApply}>Apply</button>}<button type="button" onClick={onIgnore}>Ignore</button></div>
   </article>;
 }
 function ExtractionCard({ record, documentId }: { record: Extraction; documentId?: string }) {
@@ -148,6 +164,9 @@ function ExtractionCard({ record, documentId }: { record: Extraction; documentId
   const [clearedAdditional, setClearedAdditional] = useState<Set<string>>(new Set());
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [ignoredSuggestions, setIgnoredSuggestions] = useState<Set<string>>(new Set());
+  const [aiState, setAiState] = useState<'idle' | 'loading' | 'error' | 'empty' | 'results'>('idle');
+  const [aiItems, setAiItems] = useState<AiSuggestionItem[]>([]);
+  const [aiError, setAiError] = useState('');
   const focusTarget = useRef<string | null>(null);
   const current = detail.data;
   const mutation = useMutation({ mutationFn: (patch: ExtractionPatch) => documentApi.patchExtraction(record.id, patch), onSuccess: (updated) => { cache.setQueryData(['extraction', record.id], updated); void cache.invalidateQueries({ queryKey: ['extraction'], predicate: (query) => query.queryKey[1] !== record.id }); void cache.invalidateQueries({ queryKey: ['search'] }); void cache.invalidateQueries({ queryKey: ['document-extractions', documentId] }); void cache.invalidateQueries({ queryKey: ['documents'] }); setEditing(false); setError(''); setFieldErrors({}); }, onError: (cause) => {
@@ -174,6 +193,35 @@ function ExtractionCard({ record, documentId }: { record: Extraction; documentId
       return;
     }
     // A simultaneous edit between this refetch and PATCH is not prevented.
+    await mutation.mutateAsync({ [item.field_key]: item.proposed_value });
+    await detail.refetch();
+  };
+  const fetchAiSuggestions = async () => {
+    setAiState('loading');
+    setAiError('');
+    try {
+      const response = await documentApi.requestAiSuggestions(record.id);
+      if (response.items.length === 0) {
+        setAiItems([]);
+        setAiState('empty');
+      } else {
+        setAiItems(response.items);
+        setAiState('results');
+      }
+    } catch (cause) {
+      setAiError(errorMessage(cause));
+      setAiState('error');
+    }
+  };
+  const applyAiSuggestion = async (item: AiSuggestionItem) => {
+    setError('');
+    const refreshed = await detail.refetch();
+    const latest = refreshed.data;
+    if (!latest) { setError('Could not refresh this extraction. Try again.'); return; }
+    if (JSON.stringify(suggestionValue(latest, item.field_key)) !== JSON.stringify(item.current_value)) {
+      setError('This value changed. Suggestions were refreshed; review them before applying.');
+      return;
+    }
     await mutation.mutateAsync({ [item.field_key]: item.proposed_value });
     await detail.refetch();
   };
@@ -215,6 +263,15 @@ function ExtractionCard({ record, documentId }: { record: Extraction; documentId
       {reviewCards.cards.map((card) => <ReviewCardView key={card.id} card={card} onEdit={editReviewCard} />)}
     </section>}
     {current.suggestions?.length > 0 && <section className="rule-suggestions" aria-label="Rule-based suggestions"><h4>Rule-based suggestions</h4>{current.suggestions.map((item) => <SuggestionView key={suggestionKey(item)} item={item} ignored={ignoredSuggestions.has(suggestionKey(item))} onIgnore={() => setIgnoredSuggestions((old) => new Set(old).add(suggestionKey(item)))} onApply={() => void applySuggestion(item)} busy={mutation.isPending} />)}</section>}
+    {current.status === 'completed' && <section className="ai-suggestions" aria-label="AI suggestions">
+      <div className="ai-suggestions-header">
+        <h4>AI suggestions</h4>
+        <button type="button" disabled={aiState === 'loading'} onClick={() => void fetchAiSuggestions()}>{aiState === 'loading' ? 'Getting AI suggestions…' : 'Get AI suggestions'}</button>
+      </div>
+      {aiState === 'error' && <div role="alert" className="error"><span>{aiError}</span> <button type="button" onClick={() => void fetchAiSuggestions()}>Retry</button></div>}
+      {aiState === 'empty' && <p>No AI suggestions</p>}
+      {aiState === 'results' && aiItems.map((item) => <AiSuggestionView key={aiSuggestionKey(item)} item={item} ignored={ignoredSuggestions.has(aiSuggestionKey(item))} onIgnore={() => setIgnoredSuggestions((old) => new Set(old).add(aiSuggestionKey(item)))} onApply={() => void applyAiSuggestion(item)} busy={mutation.isPending} />)}
+    </section>}
     <div className="fields">{editableFields.filter((field) => field !== 'line_items').map((field) => <div key={field}><b>{titleCase(field)}</b><span>{display(initialValue(current, field))}</span></div>)}</div>
     {Array.isArray(initialValue(current, 'line_items')) && (initialValue(current, 'line_items') as LineItem[]).length > 0 && <section className="line-items"><h4>Line items</h4><div className="table-wrap"><table><thead><tr><th>Description</th><th>Quantity</th><th>Unit price</th><th>Amount</th></tr></thead><tbody>{(initialValue(current, 'line_items') as LineItem[]).map((item, index) => <tr key={index}><td>{display(item.description)}</td><td>{display(item.quantity)}</td><td>{display(item.unit_price)}</td><td>{display(item.amount)}</td></tr>)}</tbody></table></div></section>}
     {Object.keys(current.additional_fields ?? {}).length > 0 && <section className="additional-fields"><h4>Additional invoice fields</h4>{Object.entries(current.additional_fields).map(([key, field]) => <div className="additional-field" key={key}><div className="additional-heading"><b>{field.label || titleCase(key)}</b>{field.original_labels.length > 0 && <small>Invoice labels: {field.original_labels.join(', ')}</small>}</div>{field.values.map((item, index) => <div key={`${key}-${index}`}>{renderAdditionalValue(item)}</div>)}{editing && <label className="additional-edit">Correct {field.label || titleCase(key)}<input data-review-edit-target={`additional:${key}`} aria-label={`additional ${key}`} value={additionalValues[key] ?? String(field.values[0]?.value ?? '')} onChange={(event) => { setAdditionalValues((old) => ({ ...old, [key]: event.target.value })); setClearedAdditional((old) => { const next = new Set(old); next.delete(key); return next; }); setFieldErrors((old) => ({ ...old, [key]: '' })); }} /><button type="button" onClick={() => { setClearedAdditional((old) => new Set(old).add(key)); setAdditionalValues((old) => ({ ...old, [key]: '' })); }}>Remove field</button>{fieldErrors[key] && <small className="error" role="alert">{fieldErrors[key]}</small>}</label>}</div>)}</section>}
