@@ -11,7 +11,7 @@ vi.mock('./api/client', () => ({
   documentApi: {
     listDocuments: vi.fn(), getDocument: vi.fn(), upload: vi.fn(), retryDocument: vi.fn(), rescanDocument: vi.fn(),
     segments: vi.fn(), extractionsForDocument: vi.fn(), extraction: vi.fn(), search: vi.fn(),
-    patchExtraction: vi.fn(), retryExtraction: vi.fn(),
+    patchExtraction: vi.fn(), requestAiSuggestions: vi.fn(), retryExtraction: vi.fn(),
   },
   isTerminalDocument: (status: string, activeStage?: string | null, processingOutcome?: string | null) => Boolean(processingOutcome) || (!activeStage && ['extracted', 'partially_extracted', 'review_required', 'completed', 'failed'].includes(status)),
   ApiError: class ApiError extends Error { constructor(public status: number, message: string, public body?: unknown) { super(message); } },
@@ -370,4 +370,69 @@ it('places a 422 additional-field validation message beside the matching control
   await userEvent.click(screen.getByRole('button', { name: 'Save changed fields' }));
   expect(await screen.findByRole('alert')).toHaveTextContent('This value was not accepted. Check it and try again.');
   expect(screen.queryByText('invalid_patch')).not.toBeInTheDocument();
+});
+
+describe('AI suggestions on demand', () => {
+  it('hides Get AI suggestions for ineligible failed extractions', async () => {
+    const failedDetail = { ...detail, status: 'failed', error_code: 'llm_timeout' };
+    api.extractionsForDocument.mockResolvedValue(extractionList([failedDetail]));
+    api.extraction.mockResolvedValue(failedDetail);
+    renderApp('/documents/doc-1');
+    await screen.findByText(/timed out|failed/i);
+    expect(screen.queryByRole('button', { name: 'Get AI suggestions' })).not.toBeInTheDocument();
+  });
+
+  it('handles loading, error with retry, and empty state', async () => {
+    let rejectFirst: (err: Error) => void = () => {};
+    api.requestAiSuggestions
+      .mockImplementationOnce(() => new Promise((_, reject) => { rejectFirst = reject; }))
+      .mockResolvedValueOnce({ items: [], dropped_count: 0, model: 'openai/gpt-oss-120b' });
+    renderApp('/documents/doc-1');
+    const button = await screen.findByRole('button', { name: 'Get AI suggestions' });
+    await userEvent.click(button);
+    expect(screen.getByRole('button', { name: 'Getting AI suggestions…' })).toBeDisabled();
+    rejectFirst(new ApiError(503, 'AI suggestions are temporarily unavailable'));
+    expect(await screen.findByRole('button', { name: 'Retry' })).toBeInTheDocument();
+    await userEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    expect(await screen.findByText('No AI suggestions')).toBeInTheDocument();
+  });
+
+  it('renders AI results, ignores items, and hides Apply for non-applicable items', async () => {
+    api.requestAiSuggestions.mockResolvedValue({
+      items: [
+        { field_key: 'supplier_name', current_value: 'Northstar Ltd', proposed_value: 'Northstar Limited', reason: 'Full legal name in header', confidence: 'high', evidence: 'Supplier: Northstar Limited', applicable: true },
+        { field_key: 'currency', current_value: 'USD', proposed_value: 'EUR', reason: 'Manual field check', confidence: 'low', evidence: 'EUR', applicable: false },
+      ],
+      dropped_count: 0,
+      model: 'openai/gpt-oss-120b',
+    });
+    renderApp('/documents/doc-1');
+    await userEvent.click(await screen.findByRole('button', { name: 'Get AI suggestions' }));
+    expect(await screen.findByText(/AI suggestion: supplier name/i)).toBeInTheDocument();
+    expect(screen.getByText(/Confidence: high/)).toBeInTheDocument();
+    expect(screen.getByText(/Evidence: Supplier: Northstar Limited/)).toBeInTheDocument();
+    expect(screen.getByText(/Read-only/)).toBeInTheDocument();
+    expect(screen.getAllByRole('button', { name: 'Apply' })).toHaveLength(1);
+    const ignoreButtons = screen.getAllByRole('button', { name: 'Ignore' });
+    await userEvent.click(ignoreButtons[0]);
+    expect(screen.queryByText(/AI suggestion: supplier name/i)).not.toBeInTheDocument();
+  });
+
+  it('refreshes and skips PATCH when an AI suggestion is stale', async () => {
+    api.patchExtraction.mockClear();
+    api.requestAiSuggestions.mockResolvedValue({
+      items: [
+        { field_key: 'supplier_name', current_value: 'Northstar Ltd', proposed_value: 'Northstar Limited', reason: 'Full legal name in header', confidence: 'medium', evidence: 'Supplier: Northstar Limited', applicable: true },
+      ],
+      dropped_count: 0,
+      model: 'openai/gpt-oss-120b',
+    });
+    renderApp('/documents/doc-1');
+    await userEvent.click(await screen.findByRole('button', { name: 'Get AI suggestions' }));
+    await screen.findByText(/AI suggestion: supplier name/i);
+    api.extraction.mockResolvedValueOnce({ ...detail, fields: { ...detail.fields, supplier_name: 'Changed Elsewhere' } });
+    await userEvent.click(screen.getByRole('button', { name: 'Apply' }));
+    expect(await screen.findByText('This value changed. Suggestions were refreshed; review them before applying.')).toBeInTheDocument();
+    expect(api.patchExtraction).not.toHaveBeenCalled();
+  });
 });
