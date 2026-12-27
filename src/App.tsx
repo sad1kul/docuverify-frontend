@@ -224,6 +224,11 @@ function ExtractionCard({ record, documentId }: { record: Extraction; documentId
     }
     await mutation.mutateAsync({ [item.field_key]: item.proposed_value });
     await detail.refetch();
+    setAiItems((prev) => {
+      const next = prev.filter((i) => !(i.field_key === item.field_key && i.proposed_value === item.proposed_value));
+      if (next.length === 0) setAiState('empty');
+      return next;
+    });
   };
   const value = (field: EditableField) => values[field] ?? (current && initialValue(current, field) != null ? String(initialValue(current, field)) : '');
   const retry = useMutation({ mutationFn: () => documentApi.retryExtraction(documentId!), onSuccess: () => { setError('Extraction retry queued.'); void cache.invalidateQueries({ queryKey: ['document-extractions', documentId] }); }, onError: (cause) => setError(errorMessage(cause)) });
