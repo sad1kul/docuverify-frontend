@@ -435,4 +435,23 @@ describe('AI suggestions on demand', () => {
     expect(await screen.findByText('This value changed. Suggestions were refreshed; review them before applying.')).toBeInTheDocument();
     expect(api.patchExtraction).not.toHaveBeenCalled();
   });
+
+  it('dismisses an applied AI suggestion card after a successful PATCH', async () => {
+    api.patchExtraction.mockClear();
+    api.requestAiSuggestions.mockResolvedValue({
+      items: [
+        { field_key: 'supplier_name', current_value: 'Northstar Ltd', proposed_value: 'Northstar Limited', reason: 'Full legal name in header', confidence: 'high', evidence: 'Supplier: Northstar Limited', applicable: true },
+      ],
+      dropped_count: 0,
+      model: 'openai/gpt-oss-120b',
+    });
+    api.patchExtraction.mockResolvedValue({ ...detail, fields: { ...detail.fields, supplier_name: 'Northstar Limited' }, supplier_name_norm: 'northstar limited' });
+    renderApp('/documents/doc-1');
+    await userEvent.click(await screen.findByRole('button', { name: 'Get AI suggestions' }));
+    await screen.findByText(/AI suggestion: supplier name/i);
+    await userEvent.click(screen.getByRole('button', { name: 'Apply' }));
+    await waitFor(() => expect(api.patchExtraction).toHaveBeenCalledWith('ext-1', { supplier_name: 'Northstar Limited' }));
+    await waitFor(() => expect(screen.queryByText(/AI suggestion: supplier name/i)).not.toBeInTheDocument());
+    expect(screen.getByText('No AI suggestions')).toBeInTheDocument();
+  });
 });
