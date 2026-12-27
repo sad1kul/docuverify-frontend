@@ -23,7 +23,7 @@ function record(overrides: Partial<ExtractionDetail> = {}): ExtractionDetail {
     source: 'llm', fields: { invoice_number: 'INV-7', supplier_name: 'Acme', line_items: [] },
     additional_fields: {}, original_fields: null, review_status: 'needs_review', invoice_number_norm: 'INV-7',
     supplier_name_norm: 'acme', invoice_date: null, currency: null, total_amount: null,
-    created_at: '2026-01-01T00:00:00Z', updated_at: '2026-01-01T00:00:00Z', issues: [], ...overrides,
+    created_at: '2026-01-01T00:00:00Z', updated_at: '2026-01-01T00:00:00Z', issues: [], suggestions: [], ...overrides,
   };
 }
 
