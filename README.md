@@ -1,65 +1,46 @@
 # DocuVerify Frontend
 
-React and TypeScript workspace for the AI-powered document intelligence assessment. The interface uses a review-first document workflow inside a calm enterprise navigation shell.
+A small responsive React and TypeScript UI for the local DocuVerify document processing API. It supports multi-file upload, document and extraction status polling, segment and validation review, manual field correction, retry and filtered extraction search. It has no authentication, semantic search or WebSocket connection.
 
-## Current status
+## Local setup
 
-- The application is runnable in **mock mode** with synthetic sample documents.
-- The API client boundary and local Vite proxy are in place.
-- The backend checkout currently exposes health endpoints only; document routes are not yet available. The live endpoint assumptions are documented in [`docs/backend-contract.md`](docs/backend-contract.md) and must be reconciled with the backend before enabling live mode.
-- Sample figures and invoice content are illustrative, not evaluation results.
+Requirements: Node.js 20.19+ or 22.12+, npm 10+.
 
-## Requirements
-
-- Node.js 20.19+ or 22.12+
-- npm 10+
-- FastAPI at `http://127.0.0.1:8000` only when using the live API mode
-
-## Run locally
+Use the backend's isolated local development launcher with `.env.dev`: first run `uv run --locked python scripts/run_dev.py api --check` and the equivalent `worker --check`. Confirm Postgres port 55432, Redis port 56379, queue `docuverify-dev`, and storage `var/dev-documents`. Start the API and worker using that launcher only after those checks pass. The Groq User-Agent fix must be present and the configured model must be `openai/gpt-oss-120b`. Never start the default production-connected backend for this smoke test. Then run the frontend:
 
 ```bash
-npm install
-cp .env.example .env.local
+cd docuverify-frontend
+npm ci
+# Create only when absent; preserve existing local settings.
+test -f .env.local || cp .env.example .env.local
 npm run dev
 ```
 
-Open `http://127.0.0.1:5173`. The default `VITE_API_MODE=mock` needs no backend or credentials.
+Open `http://127.0.0.1:5173`. Vite proxies `/api` to `http://127.0.0.1:8000`. Change `API_PROXY_TARGET` in `.env.local` only when the local backend listens elsewhere. The optional `DOCUVERIFY_API_KEY` is added by the development proxy as a request header and is never exposed through a `VITE_` browser variable. Do not add credentials to `.env.example`.
 
-To point the Vite proxy at a different local backend, set `API_PROXY_TARGET` in `.env.local`. If backend inspection confirms an application API key is required, set `DOCUVERIFY_API_KEY` there. Do not prefix this secret with `VITE_`; Vite variables with that prefix are exposed to browser code.
-
-## Available commands
+## Commands
 
 ```bash
-npm run dev        # local development server
+npm run lint       # ESLint
 npm run typecheck  # TypeScript project check
-npm run build      # type-check and create production assets
+npm test           # Vitest and React Testing Library with mocked API responses
+npm run build      # production TypeScript check and Vite build
 npm run preview    # serve the production build locally
 ```
 
-## UI flows
+The tests do not call the backend or external services. The live API paths and payload rules are documented in [docs/backend-contract.md](docs/backend-contract.md).
 
-- Overview with sample document counts, recent uploads and review queue.
-- Multi-file upload modal for PDF, image, XLSX, XLS and CSV files.
-- Document list with keyword filter and processing status.
-- Review screen with source-document preview, editable invoice fields, validation findings and retry action.
-- Keyword search; semantic search is marked as a preview until its backend endpoint is agreed.
+## User flows
 
-## Security notes
+- Upload PDF, image, CSV, XLS and XLSX files together; see each accepted, duplicate or rejected outcome and open an existing duplicate document when its id is returned.
+- Follow document processing and pending extraction records from the document list.
+- Review invoice segments, extraction fields, validation issue severity/codes/details and duplicate peer links.
+- Manually patch only changed writable extraction fields. Clearing a scalar sends explicit `null`; line items are replaced as a whole list. API validation errors are shown beside the editor.
+- Retry failed documents and failed extractions, including conflict responses.
+- Search extraction records by keyword and the API's documented filters with pagination.
 
-- The frontend never connects directly to Neon or the LLM provider.
-- The Groq credential belongs in the FastAPI environment, never in frontend configuration.
-- The `/api` Vite proxy is for local development. It does not replace production authentication.
-- Do not upload real invoices while the application is in mock mode; files are not persisted by the mock adapter.
-- The review pane's invoice sheet is a visual mock generated from synthetic extracted fields, not an original PDF rendering.
+## Local acceptance
 
-## Project layout
+Use the existing seeded documents first: open their extraction details, inspect errors and review status separately from document status, follow both duplicate links, and search by supplier or invoice number prefix. A completed processing job does not mean extraction succeeded. `segment_needs_review` keeps a record under review after arithmetic issues are corrected. Uploads and retries can call Groq and write local processing data; run them only within your approved call budget. All automated frontend tests use mocked responses. There is no standalone mock server.
 
-```text
-src/
-  api/        API types, mock adapter and live adapter
-  App.tsx     Workspace shell and document flows
-  main.tsx    React, router and TanStack Query setup
-  styles.css  Responsive visual system
-docs/
-  backend-contract.md
-```
+The browser always requests relative `/api/v1/...` URLs. Set only `API_PROXY_TARGET=http://127.0.0.1:8000` for the local API target; do not configure a browser-held provider key or a direct backend base URL. The development proxy is not a production deployment configuration.

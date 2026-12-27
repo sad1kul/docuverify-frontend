@@ -1,244 +1,208 @@
-import { useMemo, useState } from 'react';
-import type { ReactNode } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import {
-  ArrowDown, ArrowDownToLine, ArrowLeft, ArrowRight, BadgeCheck, Bell, Check, CheckCircle2,
-  ChevronDown, CircleAlert, CloudUpload, FileClock, FileSearch, FileSpreadsheet,
-  FileText, Filter, FolderOpen, HelpCircle, LayoutDashboard, LoaderCircle, MoreHorizontal,
-  RefreshCw, Search, Settings2, ShieldCheck, Sparkles, Upload, X, type LucideIcon,
-} from 'lucide-react';
 import { Link, NavLink, Route, Routes, useLocation, useNavigate, useParams } from 'react-router-dom';
-import { apiMode, documentApi } from './api/client';
-import type { DocumentRecord, DocumentStatus, InvoiceData, ValidationIssue } from './api/types';
+import { ApiError, documentApi, isTerminalDocument } from './api/client';
+import type { AdditionalFieldValue, DocumentRecord, Extraction, ExtractionDetail, ExtractionFilters, ExtractionPatch, Segment, UploadOutcome } from './api/types';
+import { buildReviewCards, canEditReviewCard, extractionFailureMessage, focusTargetForCard, type ReviewCard } from './reviewIssues';
 
-const queryKey = ['documents'];
+const pollMs = 2500;
+const terminalForExtraction = ['extracted', 'partially_extracted', 'review_required', 'completed'];
+const display = (value: unknown) => value === null || value === undefined || value === '' ? 'Not found in this invoice.' : typeof value === 'object' ? 'Available' : String(value);
+const statusLabel = (status: string) => ({ needs_review: 'Needs review', valid: 'Reviewed', failed: 'Failed', completed: 'Complete', extracted: 'Extracted', partially_extracted: 'Partially extracted', review_required: 'Review required' }[status] ?? status.replaceAll('_', ' '));
+const titleCase = (key: string) => key.replaceAll('_', ' ');
 
-function money(value: number | null, currency: string | null = 'USD') {
-  if (value === null) return '—';
-  try {
-    return new Intl.NumberFormat('en-US', { style: 'currency', currency: currency || 'USD', maximumFractionDigits: 2 }).format(value);
-  } catch {
-    return `${currency || ''} ${value.toFixed(2)}`.trim();
-  }
+function useDocumentIndex(offset = 0) {
+  return useQuery({
+    queryKey: ['documents', offset],
+    queryFn: async () => {
+      const list = await documentApi.listDocuments(20, offset);
+      const summaries = await Promise.all(list.items.filter((doc) => terminalForExtraction.includes(doc.status) && isTerminalDocument(doc.status, doc.active_stage, doc.processing_outcome) && doc.processing_outcome !== 'no_invoice_detected').map(async (doc) => [doc.id, await documentApi.extractionsForDocument(doc.id)] as const));
+      return { ...list, summaries: Object.fromEntries(summaries) };
+    },
+    refetchInterval: (query) => {
+      const result = query.state.data;
+      if (!result) return false;
+      const docsBusy = result.items.some((doc: DocumentRecord) => !isTerminalDocument(doc.status, doc.active_stage, doc.processing_outcome));
+      const extractionsBusy = Object.values(result.summaries).some((list) => (list.summary?.pending ?? 0) > 0);
+      return docsBusy || extractionsBusy ? pollMs : false;
+    },
+  });
 }
 
-function shortDate(value: string) {
-  return new Intl.DateTimeFormat('en', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }).format(new Date(value));
+function UploadBox({ onUploaded }: { onUploaded?: () => void }) {
+  const [outcomes, setOutcomes] = useState<UploadOutcome[]>([]);
+  const [error, setError] = useState('');
+  const cache = useQueryClient();
+  const upload = useMutation({ mutationFn: documentApi.upload, onSuccess: (result) => { setOutcomes(result.results); setError(''); void cache.invalidateQueries({ queryKey: ['documents'] }); onUploaded?.(); }, onError: (cause) => setError(cause instanceof Error ? cause.message : 'Upload failed') });
+  return <section className="panel upload-panel">
+    <label className="drop-target"><span className="upload-mark">↑</span><strong>Upload invoices</strong><span>PDF, images, CSV, XLS and XLSX. Choose several files at once.</span><input aria-label="Upload invoice files" type="file" multiple accept=".pdf,.png,.jpg,.jpeg,.tif,.tiff,.csv,.xls,.xlsx" onChange={(event) => { const files = Array.from(event.target.files ?? []); if (files.length) upload.mutate(files); event.currentTarget.value = ''; }} /></label>
+    {upload.isPending && <p role="status">Uploading files…</p>}{error && <p className="error" role="alert">{error}</p>}
+    {outcomes.length > 0 && <div className="outcomes" aria-live="polite"><h3>Upload results</h3>{outcomes.map((item, index) => <div className="outcome" key={`${item.filename}-${index}`}><span><b>{item.filename}</b><small>{item.error ?? item.status ?? 'Upload result'}</small></span><strong className={`outcome-${item.outcome}`}>{item.outcome} · {item.http_status}</strong>{item.outcome === 'duplicate' && item.document_id && <Link to={`/documents/${item.document_id}`}>Open existing document {item.document_id.slice(0, 8)}</Link>}</div>)}</div>}
+  </section>;
 }
 
-function exportDocumentCsv(documents: DocumentRecord[]) {
-  const quote = (value: string | number | null) => `"${String(value ?? '').replaceAll('"', '""')}"`;
-  const rows = [
-    ['File', 'Supplier', 'Invoice number', 'Total', 'Currency', 'Status', 'Uploaded'],
-    ...documents.map((item) => [item.fileName, item.supplierName, item.invoiceNumber, item.total, item.currency, item.status, item.uploadedAt]),
-  ];
-  const blob = new Blob([rows.map((row) => row.map(quote).join(',')).join('\n')], { type: 'text/csv;charset=utf-8' });
-  const url = URL.createObjectURL(blob);
-  const anchor = document.createElement('a');
-  anchor.href = url;
-  anchor.download = 'docuverify-documents.csv';
-  anchor.click();
-  URL.revokeObjectURL(url);
+function DocumentList() {
+  const [page, setPage] = useState(0);
+  const query = useDocumentIndex(page * 20);
+  const rows = query.data?.items ?? [];
+  return <main className="page"><div className="page-title"><div><p className="eyebrow">DOCUMENT WORKSPACE</p><h1>Invoices</h1><p>Upload files and follow extraction progress.</p></div><span className="live">Auto refreshes while work is pending</span></div>
+    <UploadBox />
+    <section className="panel"><div className="panel-heading"><div><h2>Documents</h2><p>{query.data?.total ?? 0} total · page {page + 1}</p></div><button onClick={() => void query.refetch()}>Refresh</button></div>
+      {query.isLoading ? <p role="status">Loading documents…</p> : query.isError ? <p role="alert" className="error">Could not load documents. {query.error.message}</p> : rows.length === 0 ? <p>No documents yet.</p> : <div className="table-wrap"><table><thead><tr><th>File</th><th>Type</th><th>Status</th><th>Pages</th><th>Extraction records</th><th>Uploaded</th></tr></thead><tbody>{rows.map((doc) => { const summary = query.data?.summaries[doc.id]?.summary; const isTerminal = isTerminalDocument(doc.status, doc.active_stage, doc.processing_outcome); return <tr key={doc.id}><td><Link to={`/documents/${doc.id}`}>{doc.original_filename}</Link>{!isTerminal && doc.error && <small className="error block">{doc.error}</small>}</td><td>{doc.file_type}</td><td><Status status={doc.status} /></td><td>{doc.page_count ?? '—'}</td><td>{summary ? `${summary.pending} pending · ${summary.failed} failed · ${summary.completed} complete` : isTerminal && terminalForExtraction.includes(doc.status) ? 'None' : 'Waiting'}</td><td>{new Date(doc.created_at).toLocaleString()}</td></tr>; })}</tbody></table></div>}
+      <div className="pagination"><button disabled={page === 0} onClick={() => setPage((n) => n - 1)}>Previous</button><button disabled={rows.length < 20} onClick={() => setPage((n) => n + 1)}>Next</button></div>
+    </section></main>;
 }
 
-function StatusBadge({ status }: { status: DocumentStatus }) {
-  const labels: Record<DocumentStatus, string> = {
-    uploaded: 'Uploaded', queued: 'Queued', inspecting: 'Inspecting', inspected: 'Inspected',
-    extracting: 'Extracting', validating: 'Validating', review_required: 'Needs review', completed: 'Complete', failed: 'Failed',
-  };
-  return <span className={`status status-${status}`}><span className="status-dot" />{labels[status]}</span>;
-}
+function Status({ status }: { status: string }) { return <span className={`badge badge-${status}`}>{statusLabel(status)}</span>; }
 
-function FileTypeIcon({ type }: { type: DocumentRecord['fileType'] }) {
-  const Icon = type === 'XLSX' || type === 'CSV' ? FileSpreadsheet : FileText;
-  return <span className={`file-icon file-${type.toLowerCase()}`}><Icon size={17} strokeWidth={1.8} /></span>;
-}
-
-function Sidebar() {
-  const nav = [
-    { to: '/', label: 'Overview', icon: LayoutDashboard, end: true },
-    { to: '/documents', label: 'Documents', icon: FolderOpen },
-    { to: '/review', label: 'Review queue', icon: FileSearch, count: '2' },
-    { to: '/search', label: 'Search', icon: Search },
-  ];
-  return <aside className="sidebar">
-    <Link to="/" className="brand"><span className="brand-mark"><span /></span><span>docu<span>verify</span></span></Link>
-    <div className="workspace-switch"><span className="workspace-avatar">A</span><span className="workspace-label"><b>Acme Operations</b><small>Workspace</small></span><ChevronDown size={15} /></div>
-    <div className="nav-label">WORKSPACE</div>
-    <nav className="main-nav">{nav.map(({ to, label, icon: Icon, end, count }) => <NavLink to={to} end={end} key={to} className={({ isActive }) => `nav-item${isActive ? ' active' : ''}`}><Icon size={18} strokeWidth={1.8} /><span>{label}</span>{count && <span className="nav-count">{count}</span>}</NavLink>)}</nav>
-    <div className="nav-label nav-label-lower">MANAGE</div>
-    <nav className="main-nav"><button className="nav-item" type="button"><Settings2 size={18} strokeWidth={1.8} /><span>Settings</span></button><button className="nav-item" type="button"><HelpCircle size={18} strokeWidth={1.8} /><span>Help center</span></button></nav>
-    <div className="sidebar-bottom"><div className="plan-card"><span className="plan-icon"><Sparkles size={16} /></span><div><b>Processing capacity</b><small>68% of monthly volume</small></div><span className="plan-chevron">···</span><div className="capacity-track"><span /></div></div><div className="user-row"><div className="user-avatar">SI</div><div className="user-copy"><b>Sadikul Islam</b><small>Administrator</small></div><MoreHorizontal size={18} className="user-more" /></div></div>
-  </aside>;
-}
-
-function Header({ title, subtitle, onUpload }: { title: string; subtitle: string; onUpload: () => void }) {
-  return <header className="topbar"><div className="breadcrumb"><span>Workspace</span><span className="crumb-slash">/</span><b>{title}</b></div><div className="topbar-actions"><div className="system-status"><span />All systems operational</div><button className="icon-button" aria-label="Notifications"><Bell size={18} /><i /></button><button className="top-upload" onClick={onUpload}><Upload size={16} />Upload documents</button></div><div className="mobile-heading"><span>{subtitle}</span><h1>{title}</h1></div></header>;
-}
-
-function SectionHeading({ eyebrow, title, description, actions }: { eyebrow?: string; title: string; description?: string; actions?: ReactNode }) {
-  return <div className="section-heading"><div>{eyebrow && <div className="eyebrow">{eyebrow}</div>}<h1>{title}</h1>{description && <p>{description}</p>}</div>{actions && <div className="heading-actions">{actions}</div>}</div>;
-}
-
-function StatCard({ label, value, note, icon: Icon, tone, change }: { label: string; value: string; note: string; icon: LucideIcon; tone: string; change?: string }) {
-  return <div className="stat-card"><div className={`stat-icon ${tone}`}><Icon size={19} /></div><div className="stat-label">{label}</div><div className="stat-value">{value}</div><div className="stat-note">{change && <span className="positive">{change}</span>} {note}</div></div>;
-}
-
-function DocumentTable({ documents, compact = false }: { documents: DocumentRecord[]; compact?: boolean }) {
-  const navigate = useNavigate();
-  return <div className="table-scroll"><table className="document-table"><thead><tr><th>DOCUMENT</th><th>SUPPLIER / INVOICE</th><th>UPLOADED</th><th>AMOUNT</th><th>STATUS</th><th aria-label="Actions" /></tr></thead><tbody>{documents.length ? documents.map((doc) => <tr key={doc.id} onClick={() => navigate(`/documents/${doc.id}`)} className="click-row"><td><div className="document-name"><FileTypeIcon type={doc.fileType} /><div><b>{doc.fileName}</b><small>{doc.pages} {doc.pages === 1 ? 'page' : 'pages'} <span>·</span> {doc.fileType}</small></div></div></td><td><div className="supplier-cell">{doc.supplierName || <span className="muted">—</span>}<small>{doc.invoiceNumber || 'Invoice details pending'}</small></div></td><td className="date-cell">{shortDate(doc.uploadedAt)}</td><td className="amount-cell">{money(doc.total, doc.currency)}</td><td><StatusBadge status={doc.status} /></td><td><button className="row-more" aria-label={`More actions for ${doc.fileName}`} onClick={(event) => event.stopPropagation()}><MoreHorizontal size={17} /></button></td></tr>) : <tr><td colSpan={6}><div className="empty-state"><FileSearch size={25} /><b>No documents match</b><span>Try a different search or upload a document.</span></div></td></tr>}</tbody></table>{compact && documents.length > 0 && <div className="table-footer"><span>Showing {documents.length} sample documents</span><Link to="/documents">View all documents <ArrowRight size={14} /></Link></div>}</div>;
-}
-
-function Overview() {
-  const { data, isLoading, isError } = useQuery({ queryKey, queryFn: () => documentApi.listDocuments() });
-  const documents = data?.items ?? [];
-  const reviewCount = documents.filter((doc) => doc.status === 'review_required' || doc.status === 'failed').length;
-  const failedCount = documents.filter((doc) => doc.status === 'failed').length;
-  const completedCount = documents.filter((doc) => doc.status === 'completed').length;
-  const processingCount = documents.filter((doc) => ['queued', 'inspecting', 'inspected', 'extracting', 'validating'].includes(doc.status)).length;
-  return <main className="page-content">
-    <SectionHeading eyebrow="SAMPLE WORKSPACE · MONDAY, DECEMBER 21, 2026" title="Good morning, Sadikul" description="Explore a sample of document processing and review workflows." actions={<button className="button-secondary" onClick={() => exportDocumentCsv(documents)}><ArrowDownToLine size={16} />Export sample CSV</button>} />
-    <div className="stats-grid"><StatCard label="Documents processed" value={String(completedCount)} note="in this sample set" icon={BadgeCheck} tone="tone-blue" /><StatCard label="Needs attention" value={String(reviewCount)} note="review or retry" icon={CircleAlert} tone="tone-amber" /><StatCard label="Processing" value={String(processingCount).padStart(2, '0')} note="sample jobs" icon={LoaderCircle} tone="tone-purple" /><StatCard label="Failed documents" value={`${failedCount}`} note="retry available" icon={FileClock} tone="tone-rose" /></div>
-    <section className="content-card recent-card"><div className="card-heading"><div><h2>Recent documents</h2><p>Latest uploads and processing activity</p></div><div className="card-actions"><button className="small-filter"><Filter size={15} />Last 7 days<ChevronDown size={14} /></button><Link to="/documents" className="text-link">View all <ArrowRight size={15} /></Link></div></div>{isLoading ? <div className="loading-row"><LoaderCircle className="spin" size={19} /> Loading documents…</div> : isError ? <div className="inline-error">Could not load documents. Check the API connection and retry.</div> : <DocumentTable documents={documents.slice(0, 5)} compact />}</section>
-    <div className="overview-bottom"><section className="content-card processing-card"><div className="card-heading"><div><h2>Processing activity</h2><p>Illustrative sample trend</p></div><button className="small-filter">Sample week <ChevronDown size={14} /></button></div><div className="chart-area"><div className="chart-y"><span>100</span><span>75</span><span>50</span><span>25</span><span>0</span></div><div className="chart-bars">{[['M',45,65],['T',60,76],['W',54,71],['T',77,88],['F',49,68],['S',28,40],['S',38,57]].map(([day, processed, success], i) => <div className="bar-group" key={`${day}-${i}`}><div className="bars"><span style={{ height: `${processed}%` }} /><span style={{ height: `${success}%` }} /></div><small>{day}</small></div>)}</div></div><div className="chart-legend"><span><i className="legend-processed" />Documents processed</span><span><i className="legend-success" />Successfully extracted</span></div></section><section className="content-card queue-card"><div className="card-heading"><div><h2>Review queue</h2><p>Documents needing your attention</p></div><Link to="/review" className="round-arrow"><ArrowRight size={16} /></Link></div><div className="queue-summary"><div className="queue-number">{String(reviewCount).padStart(2, '0')}</div><div><b>Documents to review</b><span>Sample review and retry items</span></div></div><div className="queue-progress"><span>Sample list</span><b>{documents.length} documents</b><div><i style={{ width: `${Math.max(16, ((documents.filter((doc) => doc.status === 'completed').length) / Math.max(1, documents.length)) * 100)}%` }} /></div></div><Link to="/review" className="review-link">Open review queue <ArrowRight size={15} /></Link></section></div>
-  </main>;
-}
-
-function DocumentsPage({ reviewOnly = false }: { reviewOnly?: boolean }) {
-  const [search, setSearch] = useState('');
-  const [filter, setFilter] = useState('All documents');
-  const { data, isLoading, isError, refetch } = useQuery({ queryKey: [...queryKey, search], queryFn: () => documentApi.listDocuments(search) });
-  const visible = useMemo(() => (data?.items ?? []).filter((doc) => {
-    if (reviewOnly) return doc.status === 'review_required' || doc.status === 'failed';
-    if (filter === 'Needs review') return doc.status === 'review_required';
-    if (filter === 'Failed') return doc.status === 'failed';
-    if (filter === 'Completed') return doc.status === 'completed';
-    return true;
-  }), [data, filter, reviewOnly]);
-  const title = reviewOnly ? 'Review queue' : 'Documents';
-  return <main className="page-content"><SectionHeading eyebrow={reviewOnly ? 'QUALITY CONTROL' : 'DOCUMENT LIBRARY'} title={title} description={reviewOnly ? 'Resolve flagged fields and verify extracted invoice details.' : 'Manage uploads, processing status and extracted invoice data.'} actions={<UploadButton />} />
-    <section className="content-card list-card"><div className="list-toolbar"><div className="segmented-tabs">{(reviewOnly ? ['Needs attention', 'All flagged'] : ['All documents', 'Needs review', 'Completed', 'Failed']).map((item) => <button key={item} onClick={() => setFilter(item === 'Needs attention' || item === 'All flagged' ? 'Needs review' : item)} className={filter === item || (reviewOnly && item === 'Needs attention') ? 'selected' : ''}>{item}{item === 'Needs review' && <span className="tab-count">2</span>}</button>)}</div><div className="list-controls"><label className="table-search"><Search size={16} /><input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search documents" /><kbd>⌘ K</kbd></label><button className="square-button" aria-label="Filter documents"><Filter size={16} /></button><button className="square-button" aria-label="Refresh" onClick={() => void refetch()}><RefreshCw size={15} /></button></div></div>{isLoading ? <div className="loading-row"><LoaderCircle size={18} className="spin" /> Loading documents…</div> : isError ? <div className="error-panel">Could not load documents. <button onClick={() => void refetch()}>Try again</button></div> : <DocumentTable documents={visible} />}</section>
-    <div className="list-note"><ShieldCheck size={15} /><span>Documents are processed in the background. You can leave this page while jobs continue.</span></div>
-  </main>;
-}
-
-function UploadButton() {
-  const [open, setOpen] = useState(false);
-  return <><button className="button-primary" onClick={() => setOpen(true)}><Upload size={16} />Upload documents</button>{open && <UploadDialog onClose={() => setOpen(false)} />}</>;
-}
-
-function UploadDialog({ onClose }: { onClose: () => void }) {
-  const [files, setFiles] = useState<File[]>([]);
-  const [dragging, setDragging] = useState(false);
-  const [message, setMessage] = useState('');
-  const queryClient = useQueryClient();
-  const upload = useMutation({ mutationFn: (items: File[]) => documentApi.uploadDocuments(items), onSuccess: () => { void queryClient.invalidateQueries({ queryKey }); setMessage('Upload added to the processing queue.'); } });
-  const addFiles = (incoming: FileList | null) => { if (!incoming) return; setFiles((current) => [...current, ...Array.from(incoming)].filter((file, index, all) => all.findIndex((candidate) => candidate.name === file.name && candidate.size === file.size) === index)); };
-  return <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}><section className="upload-modal" role="dialog" aria-modal="true" aria-labelledby="upload-title"><div className="modal-head"><div><span className="eyebrow">NEW UPLOAD</span><h2 id="upload-title">Add documents</h2><p>Upload invoices and supporting files for processing.</p></div><button className="icon-button modal-close" onClick={onClose} aria-label="Close"><X size={18} /></button></div>{message ? <div className="success-message"><CheckCircle2 size={21} /><div><b>{message}</b><span>New files will appear in your document list.</span></div></div> : <><label className={`dropzone${dragging ? ' dragging' : ''}`} onDragOver={(event) => { event.preventDefault(); setDragging(true); }} onDragLeave={() => setDragging(false)} onDrop={(event) => { event.preventDefault(); setDragging(false); addFiles(event.dataTransfer.files); }}><input type="file" multiple accept=".pdf,.jpg,.jpeg,.png,.tif,.tiff,.xlsx,.xls,.csv" onChange={(event) => addFiles(event.target.files)} /><span className="drop-icon"><CloudUpload size={23} /></span><b>Drop files here, or <em>browse</em></b><small>PDF, JPG, PNG, TIFF, XLSX, XLS, CSV · up to 50 MB per file</small></label>{files.length > 0 && <div className="selected-files">{files.map((file) => <div className="selected-file" key={`${file.name}-${file.size}`}><FileText size={15} /><span>{file.name}</span><small>{(file.size / 1024 / 1024).toFixed(1)} MB</small><button onClick={() => setFiles((current) => current.filter((item) => item !== file))} aria-label={`Remove ${file.name}`}><X size={14} /></button></div>)}</div>}<div className="upload-note"><ShieldCheck size={15} />Your files are encrypted in transit and at rest.</div></>}{upload.isError && <div className="inline-error">{upload.error.message}</div>}<div className="modal-actions"><button className="button-secondary" onClick={onClose}>{message ? 'Close' : 'Cancel'}</button>{!message && <button className="button-primary" disabled={!files.length || upload.isPending} onClick={() => upload.mutate(files)}>{upload.isPending ? <LoaderCircle size={16} className="spin" /> : <Upload size={16} />}{upload.isPending ? 'Uploading…' : `Upload ${files.length || ''} ${files.length === 1 ? 'file' : 'files'}`}</button>}</div></section></div>;
-}
-
-function ReviewPage() {
+function DocumentDetail() {
   const { id = '' } = useParams();
-  const queryClient = useQueryClient();
-  const { data: document, isLoading, isError } = useQuery({
-    queryKey: [...queryKey, id],
-    queryFn: () => documentApi.getDocument(id),
-  });
-  const [saved, setSaved] = useState(false);
-  const [invoice, setInvoice] = useState<InvoiceData>();
-  const current = invoice ?? document?.invoice;
-  const save = useMutation({
-    mutationFn: (value: InvoiceData) => documentApi.saveCorrections(id, value),
-    onSuccess: (value) => {
-      setInvoice(value.invoice);
-      setSaved(true);
-      void queryClient.invalidateQueries({ queryKey });
-    },
-  });
-  const retry = useMutation({
-    mutationFn: () => documentApi.reprocess(id),
-    onSuccess: () => {
-      setSaved(false);
-      void queryClient.invalidateQueries({ queryKey });
-    },
-  });
+  const cache = useQueryClient();
+  const doc = useQuery({ queryKey: ['document', id], queryFn: () => documentApi.getDocument(id), refetchInterval: (query) => query.state.data && !isTerminalDocument(query.state.data.status, query.state.data.active_stage, query.state.data.processing_outcome) ? pollMs : false });
+  const segments = useQuery({ queryKey: ['segments', id, doc.data?.status, doc.data?.active_stage, doc.data?.processing_outcome], queryFn: () => documentApi.segments(id), refetchInterval: () => doc.data && !isTerminalDocument(doc.data.status, doc.data.active_stage, doc.data.processing_outcome) ? pollMs : false });
+  const records = useQuery({ queryKey: ['document-extractions', id, doc.data?.status, doc.data?.active_stage, doc.data?.processing_outcome], queryFn: () => documentApi.extractionsForDocument(id), enabled: Boolean(doc.data && isTerminalDocument(doc.data.status, doc.data.active_stage, doc.data.processing_outcome) && doc.data.processing_outcome !== 'no_invoice_detected'), refetchInterval: (q) => (doc.data && !isTerminalDocument(doc.data.status, doc.data.active_stage, doc.data.processing_outcome)) || (q.state.data?.summary?.pending ?? 0) > 0 ? pollMs : false });
+  const [message, setMessage] = useState('');
+  const retryDoc = useMutation({ mutationFn: () => documentApi.retryDocument(id), onSuccess: () => { setMessage('Document retry queued.'); void cache.invalidateQueries({ queryKey: ['document'] }); void cache.invalidateQueries({ queryKey: ['documents'] }); }, onError: (cause) => setMessage(errorMessage(cause)) });
+  const rescanDoc = useMutation({ mutationFn: () => documentApi.rescanDocument(id), onSuccess: () => { setMessage('Document rescan queued.'); void cache.invalidateQueries({ queryKey: ['document'] }); void cache.invalidateQueries({ queryKey: ['segments', id] }); void cache.invalidateQueries({ queryKey: ['documents'] }); }, onError: (cause) => setMessage(errorMessage(cause)) });
+  const retryExtraction = useMutation({ mutationFn: () => documentApi.retryExtraction(id), onSuccess: () => { setMessage('Extraction retry queued.'); void cache.invalidateQueries({ queryKey: ['document-extractions', id] }); void cache.invalidateQueries({ queryKey: ['documents'] }); }, onError: (cause) => setMessage(errorMessage(cause)) });
+  if (doc.isLoading) return <main className="page"><p role="status">Loading document…</p></main>;
+  if (doc.isError) return <main className="page"><p role="alert" className="error">{doc.error.message}</p></main>;
+  const document = doc.data;
+  if (!document) return <main className="page"><p role="alert" className="error">Document not found.</p></main>;
+  const processing = !isTerminalDocument(document.status, document.active_stage, document.processing_outcome);
+  const noInvoiceDetected = document.processing_outcome === 'no_invoice_detected';
+  const allRecords = records.data?.items ?? [];
+  return <main className="page"><Link to="/">← Documents</Link><div className="page-title"><div><p className="eyebrow">DOCUMENT DETAIL</p><h1>{document.original_filename}</h1><p>{document.file_type} · {document.page_count ?? 'Unknown'} pages · {document.id}</p></div><Status status={document.status} /></div>
+    {['failed', 'partially_extracted'].includes(document.status) && !noInvoiceDetected && <button disabled={retryDoc.isPending || processing} onClick={() => retryDoc.mutate()}>Retry document</button>}{message && <p role="status">{message}</p>}
+    {processing ? <section className="panel" aria-label="Document processing"><p role="status">Document processing is in progress.</p>{document.active_stage && <p>Current stage: {document.active_stage.replaceAll('_', ' ')}</p>}</section> : noInvoiceDetected ? <section className="panel no-invoice-notice" aria-label="No invoice detected"><p><strong>No invoice structure detected in this document.</strong></p><p>Non-invoice documents such as task briefs, contracts, and resumes do not produce extraction records.</p><button disabled={rescanDoc.isPending} onClick={() => rescanDoc.mutate()}>Rescan document</button></section> : document.error && <p className="error">{document.error}</p>}
+    {!processing && <section className="panel"><div className="panel-heading"><div><h2>Invoice segments</h2><p>Automatic segmentation boundaries</p></div></div>{segments.isError ? <p role="alert">{segments.error.message}</p> : segments.isLoading ? <p>Loading segments…</p> : segments.data?.length ? <div className="table-wrap"><table><thead><tr><th>Segment</th><th>Pages</th><th>Status</th><th>Confidence</th><th>Invoice hint</th><th>Reasons</th><th>Source</th></tr></thead><tbody>{segments.data.map((s: Segment) => <tr key={s.id}><td>{s.segment_index}</td><td>{s.page_start}–{s.page_end}</td><td>{statusLabel(s.status)}</td><td>{s.confidence}</td><td>{s.invoice_number_hint ?? '—'}</td><td>{s.reasons.map((reason) => titleCase(reason)).join(', ')}</td><td>{s.source}</td></tr>)}</tbody></table></div> : <p>No segments.</p>}</section>}
+    {!processing && !noInvoiceDetected && <section className="panel"><div className="panel-heading"><div><h2>Extraction records</h2><p>{records.data?.summary ? `${records.data.summary.pending} pending · ${records.data.summary.failed} failed · ${records.data.summary.skipped} skipped` : 'Loading status…'}</p></div>{document.status === 'extracted' && records.data?.summary?.failed ? <button disabled={retryExtraction.isPending} onClick={() => retryExtraction.mutate()}>Retry failed extractions</button> : null}</div>
+      {records.isError ? <p role="alert">{records.error.message}</p> : records.isLoading ? <p>Loading extraction records…</p> : allRecords.length ? <div className="record-list">{allRecords.map((record) => <ExtractionCard key={record.id} record={record} documentId={id} />)}</div> : <p>No extraction records.</p>}
+    </section>}
+    </main>;
+}
 
-  if (isLoading) return <main className="page-content"><div className="loading-row"><LoaderCircle className="spin" size={18} /> Loading document…</div></main>;
-  if (isError || !document) return <main className="page-content"><div className="error-panel">Document not found or unavailable. <Link to="/documents">Return to documents</Link></div></main>;
+function errorMessage(error: unknown) { return error instanceof ApiError ? `${error.message}${error.status === 409 ? ' (request conflicts with the current processing state)' : ''}` : error instanceof Error ? error.message : 'Request failed'; }
 
-  const updateInvoice = (patch: Partial<InvoiceData>) => {
-    if (current) setInvoice({ ...current, ...patch });
+const editableFields = ['invoice_number', 'invoice_date', 'supplier_name', 'customer_name', 'subtotal', 'tax', 'total', 'currency', 'line_items'] as const;
+type EditableField = typeof editableFields[number];
+type LineItem = { description?: string; quantity?: string | number; unit_price?: string | number; amount?: string | number };
+function initialValue(record: ExtractionDetail, field: EditableField) {
+  if (field in record.fields) {
+    const stored = record.fields[field];
+    if (field === 'invoice_date' && typeof stored === 'object' && stored !== null && 'iso' in stored) return String(stored.iso ?? '');
+    return stored;
+  }
+  if (field === 'invoice_date') return record.invoice_date;
+  if (field === 'invoice_number') return record.invoice_number_norm;
+  if (field === 'supplier_name') return record.supplier_name_norm;
+  if (field === 'currency') return record.currency;
+  if (field === 'total') return record.total_amount;
+  return field === 'line_items' ? [] : null;
+}
+function reviewText(value: AdditionalFieldValue) { return value.status === 'uncertain' || value.status === 'conflicting' ? 'Please review.' : null; }
+function renderAdditionalValue(value: AdditionalFieldValue) {
+  return <div className="additional-value"><span>{value.value === null ? (reviewText(value) ?? 'Not found in this invoice.') : String(value.value)}</span>{reviewText(value) && value.value !== null && <strong>{reviewText(value)}</strong>}{value.evidence && <small>Invoice text: {value.evidence}</small>}{value.page !== null && <small>Page {value.page}</small>}</div>;
+}
+function ReviewCardView({ card, onEdit }: { card: ReviewCard; onEdit: (card: ReviewCard) => void }) {
+  return <article className={`review-card review-card-${card.severity}`} aria-label={`${card.severityLabel}: ${card.title}`}>
+    <div className="review-card-heading"><h5>{card.title}</h5><span className="review-severity">{card.severityLabel}</span></div>
+    {card.scope !== 'invoice' && <div className="review-current"><b>Current value</b><ul>{card.currentValues.map((value, index) => <li key={`${card.id}-value-${index}`}>{value}</li>)}</ul></div>}
+    <ul className="review-reasons">{card.reasons.map((reason, index) => <li key={`${card.id}-${reason.code}-${index}`}><span>{reason.text}</span>{reason.evidence && <small>{reason.page !== null ? `Page ${reason.page}: ` : ''}{reason.evidence}</small>}</li>)}</ul>
+    {card.relatedExtractionId && <Link to={`/search?extraction_id=${card.relatedExtractionId}`}>Compare the linked invoice</Link>}
+    {canEditReviewCard(card) && <button type="button" onClick={() => onEdit(card)}>Edit manually</button>}
+  </article>;
+}
+function ExtractionCard({ record, documentId }: { record: Extraction; documentId?: string }) {
+  const detail = useQuery({ queryKey: ['extraction', record.id], queryFn: () => documentApi.extraction(record.id), refetchInterval: (query) => query.state.data?.status === 'pending' ? pollMs : false });
+  const cache = useQueryClient();
+  useEffect(() => { void cache.invalidateQueries({ queryKey: ['extraction', record.id] }); }, [cache, record.id, record.status, record.updated_at]);
+  const [editing, setEditing] = useState(false);
+  const [values, setValues] = useState<Record<string, string>>({});
+  const [cleared, setCleared] = useState<Set<string>>(new Set());
+  const [lineItems, setLineItems] = useState<LineItem[]>([]);
+  const [error, setError] = useState('');
+  const [additionalValues, setAdditionalValues] = useState<Record<string, string>>({});
+  const [clearedAdditional, setClearedAdditional] = useState<Set<string>>(new Set());
+  const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
+  const focusTarget = useRef<string | null>(null);
+  const current = detail.data;
+  const mutation = useMutation({ mutationFn: (patch: ExtractionPatch) => documentApi.patchExtraction(record.id, patch), onSuccess: (updated) => { cache.setQueryData(['extraction', record.id], updated); void cache.invalidateQueries({ queryKey: ['extraction'], predicate: (query) => query.queryKey[1] !== record.id }); void cache.invalidateQueries({ queryKey: ['search'] }); void cache.invalidateQueries({ queryKey: ['document-extractions', documentId] }); void cache.invalidateQueries({ queryKey: ['documents'] }); setEditing(false); setError(''); setFieldErrors({}); }, onError: (cause) => {
+    if (cause instanceof ApiError && cause.status === 422) {
+      const body = cause.body as { detail?: unknown } | undefined;
+      const message = typeof body?.detail === 'string' ? body.detail : cause.message;
+      const index = message.match(/additional_fields\[(\d+)\]/)?.[1];
+      if (index !== undefined) {
+        const changedKeys = Object.entries(additionalValues).filter(([key, next]) => !clearedAdditional.has(key) && next !== String(current?.additional_fields[key]?.values[0]?.value ?? '')).map(([key]) => key);
+        const orderedKeys = [...changedKeys, ...Array.from(clearedAdditional)];
+        const key = orderedKeys[Number(index)];
+        if (key) setFieldErrors((old) => ({ ...old, [key]: 'This value was not accepted. Check it and try again.' }));
+        else setError('One or more values were not accepted. Check the fields and try again.');
+      } else setError('One or more values were not accepted. Check the fields and try again.');
+    } else setError(errorMessage(cause));
+  } });
+  const value = (field: EditableField) => values[field] ?? (current && initialValue(current, field) != null ? String(initialValue(current, field)) : '');
+  const retry = useMutation({ mutationFn: () => documentApi.retryExtraction(documentId!), onSuccess: () => { setError('Extraction retry queued.'); void cache.invalidateQueries({ queryKey: ['document-extractions', documentId] }); }, onError: (cause) => setError(errorMessage(cause)) });
+  const beginEdit = () => { setValues({}); setCleared(new Set()); setAdditionalValues({}); setClearedAdditional(new Set()); setFieldErrors({}); const items = initialValue(current!, 'line_items'); setLineItems(Array.isArray(items) ? items.filter((item): item is LineItem => typeof item === 'object' && item !== null) : []); setEditing(true); };
+  useEffect(() => {
+    if (editing && focusTarget.current) {
+      const target = Array.from(document.querySelectorAll<HTMLElement>('[data-review-edit-target]'))
+        .find((element) => element.dataset.reviewEditTarget === focusTarget.current);
+      target?.focus();
+      focusTarget.current = null;
+    }
+  }, [editing]);
+  const editReviewCard = (card: ReviewCard) => { focusTarget.current = focusTargetForCard(card); beginEdit(); };
+  const save = () => {
+    const patch: ExtractionPatch = {};
+    for (const field of editableFields) {
+      if (cleared.has(field)) patch[field] = null;
+      else if (field === 'line_items' && values[field] !== undefined) patch[field] = lineItems;
+      else if (field !== 'line_items' && values[field] !== undefined && values[field] !== display(initialValue(current!, field))) {
+        patch[field] = values[field] === '' ? null : values[field];
+      }
+    }
+    const changedAdditional = Object.entries(additionalValues).filter(([key]) => !clearedAdditional.has(key) && additionalValues[key] !== String(current?.additional_fields[key]?.values[0]?.value ?? ''));
+    const additionalPatch = [...changedAdditional.map(([key, next]) => ({ key, value: next })), ...Array.from(clearedAdditional).map((key) => ({ key, value: null }))];
+    if (additionalPatch.length) patch.additional_fields = additionalPatch;
+    if (Object.keys(patch).length === 0) { setEditing(false); return; }
+    mutation.mutate(patch);
   };
-
-  return <main className="page-content review-page">
-    <div className="review-topline">
-      <Link to="/documents" className="back-link"><ArrowLeft size={15} />All documents</Link>
-      <div className="review-step"><span>Sample document review</span><button className="square-button" aria-label="Previous document"><ArrowLeft size={15} /></button><button className="square-button" aria-label="Next document"><ArrowRight size={15} /></button></div>
-    </div>
-    <div className="review-title">
-      <div className="title-file"><FileTypeIcon type={document.fileType} /><div><h1>{document.fileName}</h1><span>Uploaded {shortDate(document.uploadedAt)} <span className="dot-separator">·</span> {document.pages} {document.pages === 1 ? 'page' : 'pages'}</span></div></div>
-      <div className="review-title-actions"><StatusBadge status={document.status} /><button className="button-secondary"><MoreHorizontal size={16} />More</button></div>
-    </div>
-    <div className="review-layout">
-      <section className="source-panel">
-        <div className="panel-toolbar"><div><b>Source document</b><span className="source-badge"><ShieldCheck size={12} />Sample data</span></div><div><button className="square-button" aria-label="Zoom out" disabled>−</button><span className="zoom-value">100%</span><button className="square-button" aria-label="Zoom in" disabled>+</button><button className="square-button" aria-label="Download source" disabled><ArrowDownToLine size={15} /></button></div></div>
-        <div className="paper-stage">
-          {current ? <article className="invoice-paper">
-            <div className="paper-top"><div className="paper-logo"><span>{current.supplierName.charAt(0).toUpperCase()}</span><div><b>{current.supplierName.toUpperCase()}</b><small>SUPPLIER INVOICE</small></div></div><div className="paper-invoice-heading"><span>INVOICE</span><b>{current.invoiceNumber}</b></div></div>
-            <div className="paper-rule" />
-            <div className="paper-meta"><div><small>BILL TO</small><b>{current.customerName}</b><span>Customer details from source document</span></div><div><small>INVOICE DETAILS</small><span>Invoice date <b>{current.invoiceDate}</b></span><span>Pages <b>{document.pages}</b></span><span>Currency <b>{current.currency}</b></span></div></div>
-            <div className="paper-lines"><div className="paper-line header"><span>DESCRIPTION</span><span>QTY</span><span>RATE</span><span>AMOUNT</span></div>{current.lineItems.map((line) => <div className="paper-line" key={`${line.description}-${line.quantity}`}><span>{line.description}</span><span>{line.quantity}</span><span>{money(line.unitPrice, current.currency)}</span><span>{money(line.amount, current.currency)}</span></div>)}<div className="paper-empty" /><div className="paper-empty short" /></div>
-            <div className="paper-total"><div><span>Subtotal</span><b>{money(current.subtotal, current.currency)}</b></div><div><span>Tax</span><b>{money(current.tax, current.currency)}</b></div><div className="grand-total"><span>Total due</span><b>{money(current.total, current.currency)}</b></div></div>
-            <div className="paper-footer">Illustrative source preview generated from sample data.</div>
-          </article> : <div className="source-unavailable"><FileSearch size={25} /><b>Source preview unavailable</b><span>The sample record has no extracted invoice content yet.</span><span className="source-filename">{document.fileName}</span></div>}
-        </div>
-        <div className="source-footer"><span>Sample page 1</span><div><button className="square-button" aria-label="Previous page" disabled><ArrowLeft size={15} /></button><button className="square-button" aria-label="Next page" disabled><ArrowRight size={15} /></button></div><span>Fit to page <ChevronDown size={13} /></span></div>
-      </section>
-      <section className="extraction-panel">
-        <div className="extract-head"><div><div className="extract-title"><h2>Extracted information</h2><span className="ai-pill"><Sparkles size={12} />AI extracted</span></div><p>Review the fields below and correct anything that looks off.</p></div>{document.confidence !== null && <div className="confidence-pill"><span />{Math.round(document.confidence * 100)}% confidence</div>}</div>
-        {document.issues.length > 0 && <div className="validation-box"><div className="validation-title"><CircleAlert size={16} /><b>Validation needs attention</b><span>{document.issues.length} {document.issues.length === 1 ? 'issue' : 'issues'}</span></div>{document.issues.map((issue) => <Issue key={issue.id} issue={issue} />)}</div>}
-        {saved && <div className="saved-banner"><CheckCircle2 size={16} />Changes saved. Document marked complete.</div>}
-        <div className="fields-grid">{current ? <>
-          <Field label="Invoice number" value={current.invoiceNumber} onChange={(value) => updateInvoice({ invoiceNumber: value })} />
-          <Field label="Invoice date" value={current.invoiceDate} onChange={(value) => updateInvoice({ invoiceDate: value })} type="date" />
-          <Field label="Supplier name" value={current.supplierName} onChange={(value) => updateInvoice({ supplierName: value })} />
-          <Field label="Customer name" value={current.customerName} onChange={(value) => updateInvoice({ customerName: value })} />
-          <Field label="Subtotal" value={String(current.subtotal ?? '')} onChange={(value) => updateInvoice({ subtotal: value ? Number(value) : null })} prefix={current.currency} />
-          <Field label="Tax" value={String(current.tax ?? '')} onChange={(value) => updateInvoice({ tax: value ? Number(value) : null })} prefix={current.currency} />
-          <Field label="Total" value={String(current.total ?? '')} onChange={(value) => updateInvoice({ total: value ? Number(value) : null })} prefix={current.currency} />
-          <Field label="Currency" value={current.currency} onChange={(value) => updateInvoice({ currency: value })} />
-        </> : <div className="empty-extraction"><FileSearch size={18} /><span>Structured invoice fields aren't available yet.</span></div>}</div>
-        {current && <div className="line-items"><div className="line-heading"><h3>Line items</h3><button className="text-link" onClick={() => updateInvoice({ lineItems: [...current.lineItems, { description: '', quantity: 1, unitPrice: 0, amount: 0 }] })}>+ Add item</button></div><div className="line-table"><div className="line-row line-header"><span>Description</span><span>Qty</span><span>Rate</span><span>Amount</span></div>{current.lineItems.map((line, index) => <div className="line-row" key={`${line.description}-${index}`}><input aria-label={`Line item ${index + 1} description`} value={line.description} onChange={(event) => updateInvoice({ lineItems: current.lineItems.map((item, itemIndex) => itemIndex === index ? { ...item, description: event.target.value } : item) })} /><input aria-label={`Line item ${index + 1} quantity`} type="number" min="0" step="1" value={line.quantity} onChange={(event) => { const quantity = Number(event.target.value); updateInvoice({ lineItems: current.lineItems.map((item, itemIndex) => itemIndex === index ? { ...item, quantity, amount: Math.round(quantity * item.unitPrice * 100) / 100 } : item) }); }} /><input aria-label={`Line item ${index + 1} unit price`} type="number" min="0" step="0.01" value={line.unitPrice} onChange={(event) => { const unitPrice = Number(event.target.value); updateInvoice({ lineItems: current.lineItems.map((item, itemIndex) => itemIndex === index ? { ...item, unitPrice, amount: Math.round(item.quantity * unitPrice * 100) / 100 } : item) }); }} /><b>{money(line.amount, current.currency)}</b></div>)}</div></div>}
-        <div className="evidence-note"><ShieldCheck size={15} /><span>Sample values are illustrative. Real source evidence will be linked after the backend review contract is available.</span></div>
-        <div className="review-actions"><button className="button-secondary" onClick={() => retry.mutate()} disabled={retry.isPending}><RefreshCw size={15} className={retry.isPending ? 'spin' : ''} />Reprocess</button><button className="button-primary" onClick={() => current && save.mutate(current)} disabled={!current || save.isPending}>{save.isPending ? <LoaderCircle size={15} className="spin" /> : <Check size={16} />}{save.isPending ? 'Saving…' : 'Save corrections'}</button></div>
-        {(save.isError || retry.isError) && <div className="inline-error">{(save.error || retry.error)?.message}</div>}
-      </section>
-    </div>
-  </main>;
-}
-
-function Field({ label, value, onChange, type = 'text', prefix }: { label: string; value: string; onChange: (value: string) => void; type?: string; prefix?: string }) {
-  return <label className="field"><span>{label}</span><div className="field-input">{prefix && <i>{prefix}</i>}<input type={type} value={value} onChange={(event) => onChange(event.target.value)} /></div></label>;
-}
-
-function Issue({ issue }: { issue: ValidationIssue }) {
-  return <div className="issue-row"><span className={`issue-symbol ${issue.severity}`}><ArrowDown size={12} /></span><div><b>{issue.title}</b><span>{issue.detail}</span></div><button className="issue-action">View</button></div>;
+  if (!current) return <article className="record"><b>Record {record.id}</b><p>{detail.isLoading ? 'Loading details…' : detail.error?.message}</p></article>;
+  const failed = current.status === 'failed';
+  const extractionFailed = failed || current.error_code !== null;
+  const reviewCards = buildReviewCards(current);
+  return <article className="record"><div className="panel-heading"><div><h3>Record {record.record_index + 1}</h3><p><Status status={current.status} /> · {current.review_status === 'needs_review' ? 'Please review.' : statusLabel(current.review_status)}</p></div>{failed && documentId && <button disabled={retry.isPending} onClick={() => retry.mutate()}>Retry failed extraction</button>}</div>
+    {extractionFailed ? <><p role="alert" className="error">{extractionFailureMessage(current.error_code)}</p>{failed && documentId && <p className="retry-hint">Use “Retry failed extraction” to try again.</p>}</> : <>
+    {!editing && error && <p role="status">{error}</p>}
+    {reviewCards.cards.length > 0 && <section className="review-cards" aria-label="Invoice review cards">
+      {reviewCards.cards.map((card) => <ReviewCardView key={card.id} card={card} onEdit={editReviewCard} />)}
+    </section>}
+    <div className="fields">{editableFields.filter((field) => field !== 'line_items').map((field) => <div key={field}><b>{titleCase(field)}</b><span>{display(initialValue(current, field))}</span></div>)}</div>
+    {Array.isArray(initialValue(current, 'line_items')) && (initialValue(current, 'line_items') as LineItem[]).length > 0 && <section className="line-items"><h4>Line items</h4><div className="table-wrap"><table><thead><tr><th>Description</th><th>Quantity</th><th>Unit price</th><th>Amount</th></tr></thead><tbody>{(initialValue(current, 'line_items') as LineItem[]).map((item, index) => <tr key={index}><td>{display(item.description)}</td><td>{display(item.quantity)}</td><td>{display(item.unit_price)}</td><td>{display(item.amount)}</td></tr>)}</tbody></table></div></section>}
+    {Object.keys(current.additional_fields ?? {}).length > 0 && <section className="additional-fields"><h4>Additional invoice fields</h4>{Object.entries(current.additional_fields).map(([key, field]) => <div className="additional-field" key={key}><div className="additional-heading"><b>{field.label || titleCase(key)}</b>{field.original_labels.length > 0 && <small>Invoice labels: {field.original_labels.join(', ')}</small>}</div>{field.values.map((item, index) => <div key={`${key}-${index}`}>{renderAdditionalValue(item)}</div>)}{editing && <label className="additional-edit">Correct {field.label || titleCase(key)}<input data-review-edit-target={`additional:${key}`} aria-label={`additional ${key}`} value={additionalValues[key] ?? String(field.values[0]?.value ?? '')} onChange={(event) => { setAdditionalValues((old) => ({ ...old, [key]: event.target.value })); setClearedAdditional((old) => { const next = new Set(old); next.delete(key); return next; }); setFieldErrors((old) => ({ ...old, [key]: '' })); }} /><button type="button" onClick={() => { setClearedAdditional((old) => new Set(old).add(key)); setAdditionalValues((old) => ({ ...old, [key]: '' })); }}>Remove field</button>{fieldErrors[key] && <small className="error" role="alert">{fieldErrors[key]}</small>}</label>}</div>)}</section>}
+    {editing && <div className="edit-form"><h4>Manual correction</h4>{editableFields.filter((field) => field !== 'line_items').map((field) => <label key={field}>{titleCase(field)}<input data-review-edit-target={field} type={field === 'invoice_date' ? 'date' : 'text'} maxLength={field === 'currency' ? 3 : undefined} aria-label={titleCase(field)} value={value(field)} onChange={(event) => { const changed = field === 'currency' ? event.target.value.toUpperCase() : event.target.value; setValues((old) => ({ ...old, [field]: changed })); setCleared((old) => { const next = new Set(old); next.delete(field); return next; }); }} /><button type="button" onClick={() => setCleared((old) => new Set(old).add(field))}>Clear</button>{cleared.has(field) && <small>Will send null</small>}</label>)}<div className="line-item-editor"><h4>Line items</h4>{lineItems.map((item, index) => <div className="line-edit-row" key={index}>{(['description', 'quantity', 'unit_price', 'amount'] as const).map((column) => <label key={column}>{titleCase(column)}<input data-review-edit-target={`line_items[${index}].${column}`} aria-label={`line item ${index + 1} ${titleCase(column)}`} value={String(item[column] ?? '')} onChange={(event) => { const next = [...lineItems]; next[index] = { ...item, [column]: event.target.value }; setLineItems(next); setValues((old) => ({ ...old, line_items: 'changed' })); }} /></label>)}<button type="button" onClick={() => { setLineItems((old) => old.filter((_, row) => row !== index)); setValues((old) => ({ ...old, line_items: 'changed' })); }}>Remove row</button></div>)}<button type="button" onClick={() => { setLineItems((old) => [...old, {}]); setValues((old) => ({ ...old, line_items: 'changed' })); }}>Add line item</button></div>{error && <p className="error" role="alert">{error}</p>}<div className="form-actions"><button onClick={() => setEditing(false)}>Cancel</button><button className="primary" disabled={mutation.isPending} onClick={save}>Save changed fields</button></div></div>}
+    {!editing && <button onClick={beginEdit}>Edit fields</button>}
+    </>}
+  </article>;
 }
 
 function SearchPage() {
-  const [search, setSearch] = useState('');
-  const [semantic, setSemantic] = useState(false);
-  const { data, isLoading } = useQuery({ queryKey: [...queryKey, search], queryFn: () => documentApi.listDocuments(search), enabled: search.trim().length > 0 });
-  return <main className="page-content"><SectionHeading eyebrow="DOCUMENT DISCOVERY" title="Search documents" description="Find invoices by supplier, invoice number, file name or extracted content." /><section className="content-card search-card"><div className="search-large"><Search size={21} /><input autoFocus value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search invoices, suppliers, amounts…" /><kbd>↵</kbd></div><div className="search-options"><span>Search mode</span><button className={`mode-option${!semantic ? ' active' : ''}`} onClick={() => setSemantic(false)}><Search size={14} />Keyword</button><button className={`mode-option${semantic ? ' active' : ''}`} onClick={() => setSemantic(true)}><Sparkles size={14} />Semantic <span className="soon-label">Preview</span></button><span className="search-hint">Semantic search will connect when the backend endpoint is available.</span></div>{!search && <div className="search-empty"><div className="search-empty-icon"><FileSearch size={22} /></div><b>Search across your documents</b><span>Search invoice numbers, suppliers, amounts and extracted text.</span><div className="suggestions"><button onClick={() => setSearch('Northstar')}>Northstar</button><button onClick={() => setSearch('NS-1048')}>NS-1048</button><button onClick={() => setSearch('invoice')}>Invoice</button></div></div>}{search && <div className="search-results"><div className="result-count">{isLoading ? 'Searching…' : `${data?.total ?? 0} results for “${search}”`}</div>{!isLoading && <DocumentTable documents={data?.items ?? []} />}</div>}</section></main>;
-}
-
-function App() {
-  const [uploadOpen, setUploadOpen] = useState(false);
-  const titleForPath = (path: string) => path.startsWith('/documents/') ? 'Document review' : path === '/documents' ? 'Documents' : path === '/review' ? 'Review queue' : path === '/search' ? 'Search' : 'Overview';
   const location = useLocation();
-  const pageTitle = titleForPath(location.pathname);
-  const pageSubtitle = 'Document intelligence workspace';
-  return <div className="app-shell"><Sidebar /><div className="main-shell"><Header title={pageTitle} subtitle={pageSubtitle} onUpload={() => setUploadOpen(true)} /><Routes><Route path="/" element={<Overview />} /><Route path="/documents" element={<DocumentsPage />} /><Route path="/documents/:id" element={<ReviewPage />} /><Route path="/review" element={<DocumentsPage reviewOnly />} /><Route path="/search" element={<SearchPage />} /><Route path="*" element={<Overview />} /></Routes><footer className="app-footer"><span>DocuVerify · Document intelligence</span><span className="footer-health"><span />Connected to {apiMode === 'mock' ? 'sample workspace' : 'local API'}</span></footer></div>{uploadOpen && <UploadDialog onClose={() => setUploadOpen(false)} />}</div>;
+  const params = new URLSearchParams(location.search);
+  const extractionId = params.get('extraction_id');
+  const [filters, setFilters] = useState<ExtractionFilters>({ q: params.get('q') ?? '', limit: 20, offset: 0 });
+  const [applied, setApplied] = useState<ExtractionFilters>(filters);
+  const results = useQuery({ queryKey: ['search', applied], queryFn: () => documentApi.search(applied) });
+  const set = (name: keyof ExtractionFilters, value: string | boolean | number | undefined) => setFilters((current) => ({ ...current, [name]: value, offset: 0 }));
+  const extractionDetail = useQuery({ queryKey: ['extraction', extractionId], queryFn: () => documentApi.extraction(extractionId!), enabled: Boolean(extractionId) });
+  return <main className="page"><div className="page-title"><div><p className="eyebrow">EXTRACTION SEARCH</p><h1>Search invoices</h1><p>Keyword search and filter extracted records.</p></div></div>{extractionId && <section className="panel"><div className="panel-heading"><h2>Extraction record</h2><Link to="/search">Close</Link></div>{extractionDetail.data ? <ExtractionCard record={extractionDetail.data} /> : extractionDetail.isError ? <p role="alert">{extractionDetail.error.message}</p> : <p>Loading extraction…</p>}</section>}<section className="panel"><form className="filter-grid" onSubmit={(event) => { event.preventDefault(); setApplied(filters); }}><label>Keyword<input value={filters.q ?? ''} onChange={(e) => set('q', e.target.value)} placeholder="Supplier or invoice number prefix" /></label><label>Supplier<input value={filters.supplier ?? ''} onChange={(e) => set('supplier', e.target.value)} /></label><label>Invoice number<input value={filters.invoice_number ?? ''} onChange={(e) => set('invoice_number', e.target.value)} /></label><label>Document ID<input value={filters.document_id ?? ''} onChange={(e) => set('document_id', e.target.value)} /></label><label>Currency<input maxLength={3} value={filters.currency ?? ''} onChange={(e) => set('currency', e.target.value.toUpperCase())} /></label><label>Date from<input type="date" value={filters.date_from ?? ''} onChange={(e) => set('date_from', e.target.value)} /></label><label>Date to<input type="date" value={filters.date_to ?? ''} onChange={(e) => set('date_to', e.target.value)} /></label><label>Total min<input inputMode="decimal" value={filters.total_min ?? ''} onChange={(e) => set('total_min', e.target.value)} /></label><label>Total max<input inputMode="decimal" value={filters.total_max ?? ''} onChange={(e) => set('total_max', e.target.value)} /></label><label>Review status<select value={filters.review_status ?? ''} onChange={(e) => set('review_status', e.target.value || undefined)}><option value="">Any</option><option value="valid">Valid</option><option value="needs_review">Needs review</option></select></label><label>Has errors<select value={filters.has_errors === undefined ? '' : String(filters.has_errors)} onChange={(e) => set('has_errors', e.target.value === '' ? undefined : e.target.value === 'true')}><option value="">Any</option><option value="true">Yes</option><option value="false">No</option></select></label><button className="primary" type="submit">Search</button></form>
+      {results.isLoading ? <p role="status">Searching…</p> : results.isError ? <p role="alert" className="error">{results.error.message}</p> : <><p>{results.data!.total} results</p><div className="table-wrap"><table><thead><tr><th>Supplier</th><th>Invoice</th><th>Date</th><th>Total</th><th>Review</th><th>Record</th></tr></thead><tbody>{results.data!.items.map((item: Extraction) => <tr key={item.id}><td>{item.status === 'failed' ? 'Extraction failed' : item.supplier_name_norm ?? display(item.fields.supplier_name)}</td><td>{item.status === 'failed' ? 'Extraction failed' : item.invoice_number_norm ?? display(item.fields.invoice_number)}</td><td>{item.status === 'failed' ? 'Extraction failed' : item.invoice_date ?? 'Not found in this invoice.'}</td><td>{item.status === 'failed' ? 'Extraction failed' : `${item.total_amount ?? 'Not found in this invoice.'}${item.currency ? ` ${item.currency}` : ''}`}</td><td>{item.status === 'failed' ? 'Extraction failed' : item.review_status === 'needs_review' ? 'Please review.' : statusLabel(item.review_status)}</td><td><Link to={`/search?extraction_id=${item.id}`}>{item.id.slice(0, 8)}</Link></td></tr>)}</tbody></table></div><div className="pagination"><button disabled={!applied.offset} onClick={() => setApplied({ ...applied, offset: Math.max(0, (applied.offset ?? 0) - 20) })}>Previous</button><button disabled={(applied.offset ?? 0) + 20 >= results.data!.total} onClick={() => setApplied({ ...applied, offset: (applied.offset ?? 0) + 20 })}>Next</button></div></>}
+    </section></main>;
 }
 
-export default App;
+export default function App() {
+  const [showUpload, setShowUpload] = useState(false);
+  const navigate = useNavigate();
+  return <div className="app"><header className="topbar"><Link className="brand" to="/">Docu<span>Verify</span></Link><nav><NavLink to="/" end>Documents</NavLink><NavLink to="/search">Search extractions</NavLink></nav><button className="primary" onClick={() => setShowUpload((open) => !open)}>Upload files</button></header>{showUpload && <div className="global-upload"><UploadBox onUploaded={() => navigate('/')} /></div>}<Routes><Route path="/" element={<DocumentList />} /><Route path="/documents/:id" element={<DocumentDetail />} /><Route path="/search" element={<SearchPage />} /><Route path="*" element={<DocumentList />} /></Routes><footer>DocuVerify · Local API at 127.0.0.1:8000</footer></div>;
+}
